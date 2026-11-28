@@ -1,0 +1,3 @@
+@echo off
+cd /d "%~dp0"
+start "" /b cmd /c "npm start"
