@@ -1,0 +1,42 @@
+{
+  "name": "weeboo-launcher",
+  "version": "0.4.1",
+  "description": "Weeboo Launcher - open rebuild (Electron)",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "devDependencies": {
+    "electron": "^44.7.0",
+    "electron-builder": "^26.15.3"
+  },
+  "productName": "Weeboo Launcher",
+  "build": {
+    "appId": "vn.weeboo.launcher.rebuild",
+    "productName": "Weeboo Launcher",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**",
+      "renderer/**",
+      "assets/**",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.png",
+      "target": [
+        "portable"
+      ]
+    },
+    "portable": {
+      "artifactName": "WeebooLauncher-Portable.exe"
+    }
+  }
+}
