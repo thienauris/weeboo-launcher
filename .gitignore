@@ -1,0 +1,12 @@
+node_modules/
+dist/
+out/
+# local tool caches / backups
+.impeccable/
+.backup-*/
+# debug leftovers (API probes, screenshot helpers)
+probe_*.js
+shot*.png
+shot.ps1
+click_*.ps1
+esc_*.ps1
