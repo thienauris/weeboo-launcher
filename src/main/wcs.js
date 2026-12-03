@@ -7,22 +7,72 @@ const path = require('path');
 const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
+const zlib = require('zlib');
+const { promisify } = require('util');
 const { execFile } = require('child_process');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const run = (cmd, args) => new Promise((resolve) =>
-  execFile(cmd, args, { windowsHide: true, maxBuffer: 16 << 20 }, (err, stdout, stderr) =>
+const run = (cmd, args, cwd) => new Promise((resolve) =>
+  execFile(cmd, args, { cwd, windowsHide: true, maxBuffer: 16 << 20 }, (err, stdout, stderr) =>
     resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })));
 // bsdtar ships with Windows 10+; Compress-Archive dies at 2 GB ("Stream was too long", 13/10)
 const TAR = process.env.WCS_TAR || path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'tar.exe'); // WCS_TAR: test seam, the dev box (Windows Lite) has no bsdtar
+// tar.exe and file names outside the system code page (3/12): it cannot open such a path from its command line (the user
+// folder may have one), so it runs inside the folder and gets plain relative names. It packs names as "_" unless told to
+// use UTF-8, and rewrites accents when it extracts, so two saves could end up as one: zips are read here instead.
 async function zipDir(stage, zip) {
-  const r = await run(TAR, ['-a', '-cf', zip, '-C', stage, '.']);
-  if (!fs.existsSync(zip) || !fs.statSync(zip).size) throw new Error('nén thất bại: ' + (r.stderr || r.stdout || (r.err && r.err.message) || '').slice(0, 200));
+  const dir = path.dirname(zip);
+  const r = await run(TAR, ['-a', '--options', 'zip:hdrcharset=UTF-8', '-cf', path.basename(zip), '-C', path.relative(dir, stage), '.'], dir);
+  const why = (r.stderr || r.stdout || (r.err && r.err.message) || '').slice(0, 200);
+  if (!fs.existsSync(zip) || !fs.statSync(zip).size) throw new Error('nén thất bại: ' + why);
+  const packed = zipEntries(fs.readFileSync(zip));
+  const names = packed && new Set(packed.map((e) => path.normalize(e.name)));
+  const lost = names && walk(stage).find((f) => !names.has(f.rel));
+  if (lost) throw new Error(`nén thiếu file "${lost.rel}": ${why}`);
 }
+
+// What a zip holds, names exactly as packed. null = only tar can read it (names in the system code page, zip64, encryption,
+// other compression). Names are UTF-8 whenever they are valid UTF-8, flagged or not.
+function zipEntries(b) {
+  const end = b.lastIndexOf('PK\x05\x06', undefined, 'latin1');
+  if (end < 0) return null;
+  const out = [];
+  let p = b.readUInt32LE(end + 16);
+  for (let n = b.readUInt16LE(end + 10); n > 0; n--) {
+    if (p + 46 > end || b.readUInt32LE(p) !== 0x02014b50) return null;
+    const method = b.readUInt16LE(p + 10), size = b.readUInt32LE(p + 20), extraAt = p + 46 + b.readUInt16LE(p + 28), next = extraAt + b.readUInt16LE(p + 30);
+    if (b.readUInt16LE(p + 8) & 1 || ![0, 8, 93].includes(method) || size === 0xffffffff) return null;
+    let name;
+    try { name = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(b.subarray(p + 46, extraAt)); } catch { return null; }
+    const t = b.readUInt16LE(p + 12), d = b.readUInt16LE(p + 14);
+    let time = new Date(1980 + (d >> 9), ((d >> 5) & 15) - 1, d & 31, t >> 11, (t >> 5) & 63, (t & 31) * 2);
+    for (let x = extraAt; x + 9 <= next; x += 4 + b.readUInt16LE(x + 2)) if (b.readUInt16LE(x) === 0x5455 && b[x + 4] & 1) time = new Date(b.readInt32LE(x + 5) * 1000);
+    out.push({ name: name.replace(/\\/g, '/'), method, size, crc: b.readUInt32LE(p + 16), at: b.readUInt32LE(p + 42), time });
+    p = next + b.readUInt16LE(p + 32);
+  }
+  return p === end ? out : null;
+}
+const UNPACK = { 0: async (d) => d, 8: promisify(zlib.inflateRaw), 93: promisify(zlib.zstdDecompress) }; // 93: Ludusavi
 async function unzip(zip, dest) {
   fs.mkdirSync(dest, { recursive: true });
-  const r = await run(TAR, ['-xf', zip, '-C', dest]);
-  if (r.err) throw new Error('giải nén thất bại: ' + (r.stderr || r.err.message).slice(0, 200));
+  const b = fs.readFileSync(zip), entries = zipEntries(b);
+  if (!entries) {
+    const dir = path.dirname(zip);
+    const r = await run(TAR, ['-xf', path.basename(zip), '-C', path.relative(dir, dest)], dir);
+    if (r.err) throw new Error('giải nén thất bại: ' + (r.stderr || r.err.message).slice(0, 200));
+    return;
+  }
+  for (const e of entries) {
+    if (/:|^\/|(^|\/)\.\.(\/|$)/.test(e.name)) throw new Error(`giải nén thất bại: đường dẫn không hợp lệ "${e.name}"`);
+    const to = path.join(dest, e.name.replace(/[?*"<>|]/g, '_')); // "?": what launchers up to 0.4.1 packed
+    if (e.name.endsWith('/')) { fs.mkdirSync(to, { recursive: true }); continue; }
+    const start = e.at + 30 + b.readUInt16LE(e.at + 26) + b.readUInt16LE(e.at + 28);
+    const body = await UNPACK[e.method](b.subarray(start, start + e.size));
+    if (zlib.crc32(body) !== e.crc) throw new Error(`giải nén thất bại: "${e.name}" bị hỏng`);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, body);
+    fs.utimesSync(to, e.time, e.time);
+  }
 }
 
 /* ---------- registry / steam ---------- */
@@ -57,28 +107,28 @@ async function activeAccount() {
   return au && au !== '0' ? au : null;
 }
 
-// loginusers.vdf maps Steam AccountName -> SteamID64; userdata folder = SteamID64 - 76561197960265728.
-// Lets us know the account BEFORE Steam is started (the launcher knows the username from get-account).
+// Steam's own files map a username to its SteamID64 (userdata folder = SteamID64 - 76561197960265728), so the account
+// is known BEFORE Steam is started. loginusers.vdf is missing on some machines (3/12); config.vdf "Accounts" is not.
 async function accountByUsername(username) {
   if (!username) return null;
+  const want = String(username).toLowerCase();
   for (const r of await steamRoots()) {
-    let txt = '';
-    try { txt = fs.readFileSync(path.join(r, 'config', 'loginusers.vdf'), 'utf8'); } catch { continue; }
-    const re = /"(\d{17})"\s*\{[^}]*?"AccountName"\s+"([^"]+)"/g;
-    let m;
-    while ((m = re.exec(txt))) {
-      if (m[2].toLowerCase() === String(username).toLowerCase()) return String(BigInt(m[1]) - 76561197960265728n);
+    for (const [file, re] of [['loginusers.vdf', /"(?<id>\d{17})"\s*\{[^}]*?"AccountName"\s+"(?<name>[^"]+)"/g], ['config.vdf', /"(?<name>[^"]+)"\s*\{\s*"SteamID"\s+"(?<id>\d{17})"/g]]) {
+      let txt = '';
+      try { txt = fs.readFileSync(path.join(r, 'config', file), 'utf8'); } catch { continue; }
+      for (const m of txt.matchAll(re)) if (m.groups.name.toLowerCase() === want) return String(BigInt(m.groups.id) - 76561197960265728n);
     }
   }
   return null;
 }
 
-// Order (from wcs.ps1 Resolve-Account): registry -> username map -> remembered -> the only userdata dir that has <appid>.
-async function resolveAccount(appId, { username, remembered } = {}) {
-  const au = await activeAccount();
+// A known username only ever resolves to the account Steam itself recorded for it: whoever is logged in now, or was
+// seen last, may be somebody else. Without a username: logged-in user -> last one seen -> the only userdata dir with <appid>.
+async function resolveAccount(appId, { account, username, remembered } = {}) {
+  if (account) return { account: String(account), how: 'given' };
+  if (username) { const a = await accountByUsername(username); return { account: a, how: a ? 'steam-config' : 'unproven' }; }
+  const au = (await steamRunning()) && (await activeAccount()); // a killed Steam leaves its last ActiveUser behind
   if (au) return { account: au, how: 'steam' };
-  const byName = await accountByUsername(username);
-  if (byName) return { account: byName, how: 'loginusers' };
   if (remembered) return { account: String(remembered), how: 'remembered' };
   const cands = [];
   for (const r of await steamRoots()) {
@@ -276,11 +326,15 @@ async function retry(fn, tries = 4) {
 // API wrote to, so every old version is still there under users/639/games/<repo>/{versions,metadata}/<versionId>.*
 const r2 = require('./r2');
 const R2_USER = 'users/639/games';
+// Version ids: <stamp>Z-<sha8>. A "side-" prefix = a session that was not based on the latest save, "old-" = a local save
+// the user chose to replace. Neither is ever restored on its own, and launchers up to 0.4.1 do not even list them.
+const stamp = (versionId) => String(versionId || '').replace(/^\D+-/, ''); // without the prefix, so ids sort by time
+const isMain = (v) => !/^(side|old)-/.test(v.versionId);
 const spath = (appId, name) => `${R2_USER}/steam-${appId}/versions/${name}`;
 async function listVersions(token, appId) {
   const out = [];
   for (const x of await retry(() => r2.list(spath(appId, '')), 3)) {
-    const m = x.key.match(/\/(\d{8}T\d{6}\d*Z-[0-9a-f]{8})\.zip$/);
+    const m = x.key.match(/\/((?:side-|old-)?\d{8}T\d{6}\d*Z-[0-9a-f]{8})\.zip$/);
     if (m) out.push({ versionId: m[1], createdAtUtc: x.lastModified, sizeBytes: x.size, sha256: null });
   }
   // fallback source: manual packs on the public GitHub release "saves" (made with pack_manual_save.js while the
@@ -292,7 +346,7 @@ async function listVersions(token, appId) {
       if (m) out.push({ versionId: m[1], createdAtUtc: a.updated_at, sizeBytes: a.size, sha256: null, url: a.browser_download_url });
     }
   } catch {}
-  return out.sort((x, y) => (x.versionId < y.versionId ? 1 : -1)); // newest first, like the old API
+  return out.sort((x, y) => (stamp(x.versionId) < stamp(y.versionId) ? 1 : -1)); // newest first, like the old API
 }
 
 // apps that have at least one save on R2 (e.g. Dying Light played on the Hellblade account, not in the library and not
@@ -327,8 +381,8 @@ async function downloadVersion(token, appId, versionId, dest) {
 const sha256 = (file) => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 // Upload one save zip, return the NEW versionId.
-async function sendSave(token, appId, zip) {
-  const versionId = `${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}${String(Date.now() % 1000).padStart(3, '0')}Z-${sha256(zip).slice(0, 8)}`;
+async function sendSave(token, appId, zip, prefix = '') {
+  const versionId = `${prefix}${new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15)}${String(Date.now() % 1000).padStart(3, '0')}Z-${sha256(zip).slice(0, 8)}`;
   await retry(() => r2.put(spath(appId, versionId + '.zip'), zip), 3);
   return versionId;
 }
@@ -358,6 +412,33 @@ async function deleteApp(appId) {
   return { deleted: keys.length };
 }
 
+/* ---------- which cloud version the local save is based on (per machine + account + game) ---------- */
+// { versionId, hash, files, bytes, side }: hash = content that is safely in the cloud (null when it is not),
+// side = newest side version already dealt with on this machine. No record = we do not know where the save came from.
+const basePath = (appId) => path.join(LAD, 'WeebooLauncher', `save-${appId}.json`);
+const readBases = (appId) => { try { return JSON.parse(fs.readFileSync(basePath(appId), 'utf8')); } catch { return {}; } };
+const readBase = (appId, account) => readBases(appId)[account] || null;
+function writeBase(appId, account, rec) {
+  fs.mkdirSync(path.dirname(basePath(appId)), { recursive: true });
+  fs.writeFileSync(basePath(appId), JSON.stringify({ ...readBases(appId), [account]: rec || undefined }));
+}
+const totalBytes = (files) => files.reduce((n, f) => n + f.size, 0);
+// content only, no names: account folders are renamed between accounts
+const contentHash = (files) => crypto.createHash('sha256').update(files.map((f) => sha256(f.abs)).sort().join()).digest('hex');
+// A save that lost half its files or bytes since the record was written is not its continuation (game reinstalled, new
+// game). shortcut: a game with fixed-size save files can still slip through when started outside the launcher.
+const continues = (rec, latest, files) => !!rec && rec.versionId === latest.versionId && files.length > 0
+  && files.length * 2 >= (rec.files || 0) && totalBytes(files) * 2 >= (rec.bytes || 0);
+const localFiles = async (account, appId) => (await collect(account, appId)).flatMap((s) => s.files);
+const newestSide = (versions) => (versions.find((v) => v.versionId.startsWith('side-')) || {}).versionId;
+
+// The session about to start must not become the main save (failed sync + "play anyway"). account unknown = all of them.
+const held = new Set();
+function hold(appId, account) {
+  held.add(String(appId));
+  if (account) writeBase(appId, account, null); else fs.rmSync(basePath(appId), { force: true });
+}
+
 /* ---------- commands ---------- */
 async function status(appId, opts) {
   const { account, how } = await resolveAccount(appId, opts);
@@ -367,13 +448,21 @@ async function status(appId, opts) {
   return { account, how, dir: sources.map((s) => s.abs).join(' ; '), files: files.map((f) => ({ rel: f.rel, size: f.size, mtime: f.mtime })), newest: newest(files) };
 }
 
+// opts.kind: 'main' = the user said so, 'old' = copy of a save about to be replaced. Otherwise it becomes the main (latest)
+// version only when it continues the latest one; anything else, or opts.side, is stored next to it as "side-".
 // Zip layout: remote/ (Steam Cloud) + ext/<i>/ (manifest paths) + wcs.json {ext:[{p,file}]} mapping i -> placeholder path.
 async function backup(token, appId, opts) {
   const { account } = await resolveAccount(appId, opts);
   if (!account) throw new Error('không xác định được account Steam (mở Steam qua nút Chơi một lần)');
   const sources = (await collect(account, appId)).filter((s) => s.files.length);
-  if (!sources.length) throw new Error('không thấy file save nào (userdata/remote rỗng và không có thư mục save ngoài)');
-  // ponytail: no per-game slot-size floor (wcs -GoodSlot); a fresh "new game" save can be uploaded. Versions are never deleted, so recoverable.
+  if (!sources.length) throw Object.assign(new Error('không thấy file save nào (userdata/remote rỗng và không có thư mục save ngoài)'), { code: 'no-save' });
+  const files = sources.flatMap((s) => s.files), rec = readBase(appId, account);
+  let side = false, versions = [];
+  if (!opts.kind) {
+    versions = await listVersions(token, appId);
+    const latest = versions.find(isMain);
+    side = !!latest && (!!opts.side || !continues(rec, latest, files));
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wcs-backup-'));
   const stage = path.join(tmp, 'stage');
   const zip = path.join(tmp, 'up.zip');
@@ -386,10 +475,14 @@ async function backup(token, appId, opts) {
       if (s.file) { fs.mkdirSync(dest, { recursive: true }); fs.copyFileSync(s.abs, path.join(dest, path.basename(s.abs))); }
       else fs.cpSync(s.abs, dest, { recursive: true });
     }
+    const hash = contentHash(walk(stage)); // of the copy that is uploaded, not of files the game may still touch
+    if (side && rec && rec.hash === hash) return { versionId: rec.versionId, files: files.length, bytes: 0, account, unchanged: true }; // nothing new was played
     fs.writeFileSync(path.join(stage, 'wcs.json'), JSON.stringify({ ext, appId: String(appId), account }));
     await zipDir(stage, zip);
-    const versionId = await sendSave(token, appId, zip);
-    return { versionId, files: sources.reduce((n, s) => n + s.files.length, 0), bytes: fs.statSync(zip).size, account };
+    const versionId = await sendSave(token, appId, zip, side ? 'side-' : opts.kind === 'old' ? 'old-' : '');
+    if (side) writeBase(appId, account, { ...rec, side: versionId });
+    else if (opts.kind !== 'old') writeBase(appId, account, { versionId, hash, files: files.length, bytes: totalBytes(files), side: newestSide(versions) });
+    return { versionId, files: files.length, bytes: fs.statSync(zip).size, account, side };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
@@ -611,7 +704,8 @@ async function ludusaviTargets(appId, account, manifest, create) {
 
 // Download + verify + extract one version into a temp dir; returns { src, files, tmp, meta }.
 async function fetchVersion(token, appId, versionId) {
-  const meta = (await listVersions(token, appId)).find((v) => v.versionId === versionId);
+  const versions = await listVersions(token, appId);
+  const meta = versions.find((v) => v.versionId === versionId);
   if (!meta) throw new Error(`không thấy version ${versionId} trên cloud`);
   const want = await expectedHash(appId, versionId);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wcs-restore-'));
@@ -633,11 +727,11 @@ async function fetchVersion(token, appId, versionId) {
       fs.rmSync(tmp, { recursive: true, force: true });
       throw new Error('gói không có file nào - từ chối khôi phục');
     }
-    return { src: ex, files, tmp, meta, manifest };
+    return { src: ex, files, tmp, meta, versions, manifest };
   }
   let lud = null;
   try { lud = await ludusaviStage(ex, tmp, appId); } catch (e) { fs.rmSync(tmp, { recursive: true, force: true }); throw e; }
-  if (lud) return { src: lud.src, files: walk(lud.src), tmp, meta, manifest: lud.manifest };
+  if (lud) return { src: lud.src, files: walk(lud.src), tmp, meta, versions, manifest: lud.manifest };
   const dirs = [];
   const findRemote = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { if (!e.isDirectory()) continue; if (e.name === 'remote') dirs.push(path.join(d, e.name)); findRemote(path.join(d, e.name)); } };
   findRemote(ex);
@@ -647,14 +741,15 @@ async function fetchVersion(token, appId, versionId) {
   else { fs.rmSync(tmp, { recursive: true, force: true }); throw new Error(`gói có ${dirs.length} thư mục 'remote' - không nhận dạng được`); }
   const files = walk(src);
   if (!files.length) { fs.rmSync(tmp, { recursive: true, force: true }); throw new Error('gói không có file nào - từ chối khôi phục'); }
-  return { src, files, tmp, meta };
+  return { src, files, tmp, meta, versions };
 }
 
 async function restore(token, appId, versionId, opts = {}) {
   if (await steamRunning()) throw new Error('Steam đang chạy - phải thoát Steam hẳn trước khi khôi phục');
   const { account } = await resolveAccount(appId, opts);
   if (!account) throw new Error('không xác định được account Steam');
-  const { src, files, tmp, manifest } = await fetchVersion(token, appId, versionId);
+  const { src, tmp, manifest, versions } = await fetchVersion(token, appId, versionId);
+  if (await steamRunning()) { fs.rmSync(tmp, { recursive: true, force: true }); throw new Error('Steam vừa được mở lại trong lúc tải - không ghi gì'); } // the download can take minutes
   const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14); // 14, not 15: the 15th char is the '.' before the ms, and a name ending in '.' is hard to open or delete on Windows
   const curSteamId64 = String(BigInt(account) + 76561197960265728n);
   // copy a tree (or one file) into dest, keeping a .wcsbak-<ts> copy of what was there; verify sizes
@@ -674,6 +769,7 @@ async function restore(token, appId, versionId, opts = {}) {
     return list.length;
   };
   try {
+    writeBase(appId, account, null); // a restore that dies halfway must not leave a half-written save marked as good
     let n = 0, dir;
     if (manifest && manifest.ludusavi) {
       // every destination is resolved and checked BEFORE the first byte is written
@@ -703,40 +799,73 @@ async function restore(token, appId, versionId, opts = {}) {
     }
     const rc = path.join(dir, 'remotecache.vdf');
     if (!opts.keepIndex && fs.existsSync(rc)) fs.renameSync(rc, `${rc}.wcsbak-${ts}`);
+    // whatever version was picked, it now stands in for the latest one: the next Play keeps it, the next backup is a normal one
+    const now = await localFiles(account, appId);
+    writeBase(appId, account, { versionId: (versions.find(isMain) || versions[0]).versionId, hash: contentHash(now), files: now.length, bytes: totalBytes(now), side: newestSide(versions) });
     return { account, dir, files: n, versionId, ...(manifest && manifest.ludusavi ? { ludusavi: true, registry: !!manifest.registry } : {}) };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
-// Compare newest local file with newest file in the latest cloud version; restore only when local is older.
-// ponytail: wcs.ps1 compares the game's main slot file (per-game pattern). We compare any file, so a settings
-// file touched at launch makes local look "newer" and skips restore - the safe direction. Manual restore still works.
+// Compare the local save with the cloud, writing nothing. state: 'no-cloud' | 'keep' (local continues the latest version)
+// | 'restore' (no local save, or an untouched copy of an older version) | 'ask'. options = the saves the user could want;
+// more than one = the user decides. File dates are not used: one new config file made a fresh machine look "newer" (3/12).
+async function compare(token, appId, account) {
+  const versions = await listVersions(token, appId);
+  if (!versions.length) return { state: 'no-cloud', options: [] };
+  const latest = versions.find(isMain) || versions[0];
+  const rec = readBase(appId, account);
+  const local = await localFiles(account, appId);
+  const sizes = {};
+  let state, hash = null, same = false;
+  if (continues(rec, latest, local)) state = 'keep';
+  else {
+    const { files, tmp, manifest } = await fetchVersion(token, appId, latest.versionId);
+    try {
+      sizes[latest.versionId] = totalBytes(files);
+      if (manifest && manifest.ludusavi) {
+        // "local" for a Ludusavi pack = also whatever already sits where the pack would be written (collect() can miss it)
+        const t = await ludusaviTargets(appId, account, manifest, false);
+        const here = [t.remote, t.shots].filter(Boolean).flatMap(walk);
+        for (const e of t.entries) if (fs.existsSync(e.dest)) here.push(...(e.file ? [{ rel: path.basename(e.dest), abs: e.dest, ...stat(e.dest) }] : walk(e.dest)));
+        const seen = new Set(local.map((f) => f.abs.toLowerCase()));
+        local.push(...here.filter((f) => !seen.has(f.abs.toLowerCase())));
+      }
+      if (local.length) hash = contentHash(local);
+      same = hash === contentHash(files);
+      if (!local.length) state = 'restore';
+      else if (same || continues(rec, latest, local)) state = 'keep';
+      else if (rec && rec.hash === hash && stamp(latest.versionId) > stamp(rec.versionId)) state = 'restore';
+      else state = 'ask';
+    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+  }
+  const options = [];
+  if (state !== 'restore') options.push({ id: 'local', time: newest(local).mtime, bytes: totalBytes(local) });
+  // a side session newer than the latest save may hold hours of play: never skip it silently
+  const side = versions.slice(0, versions.indexOf(latest)).find((v) => v.versionId.startsWith('side-'));
+  for (const v of [state !== 'keep' && latest, side && !(options.length && rec && rec.side === side.versionId) && side]) {
+    if (v) options.push({ id: v.versionId, time: Date.parse(v.createdAtUtc), bytes: sizes[v.versionId] || v.sizeBytes, side: v !== latest });
+  }
+  return { state, options, latest, rec, local, hash: same ? hash : null, side: newestSide(versions) };
+}
+// Before play, Steam closed. Returns { action: 'ask', options } when only the user can tell which save is the real one;
+// call again with opts.choice = the id picked.
 async function sync(token, appId, opts = {}) {
   const { account, how } = await resolveAccount(appId, opts);
   if (!account) return { action: 'skip', reason: 'no-account', how };
-  const versions = await listVersions(token, appId);
-  if (!versions.length) return { action: 'skip', reason: 'no-cloud' };
-  const latest = versions[0];
-  let local = newest((await collect(account, appId)).flatMap((s) => s.files));
-  const { files, tmp, manifest } = await fetchVersion(token, appId, latest.versionId);
-  const cloud = newest(files);
-  fs.rmSync(tmp, { recursive: true, force: true });
-  if (manifest && manifest.ludusavi) {
-    // "local" for a Ludusavi pack = whatever already sits where the pack would be written (collect() can miss it:
-    // e.g. Tomb Raider's folder is the SteamID64 while the manifest path resolves to the 32-bit id), so a newer
-    // local save is never rolled back by an automatic restore.
-    const t = await ludusaviTargets(appId, account, manifest, false);
-    const here = [];
-    if (t.remote) here.push(...walk(t.remote));
-    if (t.shots) here.push(...walk(t.shots));
-    for (const e of t.entries) { if (!fs.existsSync(e.dest)) continue; if (e.file) here.push({ rel: path.basename(e.dest), abs: e.dest, ...stat(e.dest) }); else here.push(...walk(e.dest)); }
-    const n2 = newest(here);
-    if (n2 && (!local || n2.mtime > local.mtime)) local = n2;
+  const c = await compare(token, appId, account);
+  if (c.options.length > 1 && !opts.choice) return { action: 'ask', options: c.options };
+  const pick = opts.choice || (c.options[0] || {}).id;
+  let r = { action: 'skip', reason: c.state };
+  if (pick === 'local') {
+    // hash null after a choice: this content is not in the cloud yet, so it must never be replaced without asking
+    if (opts.choice || c.hash) writeBase(appId, account, { versionId: c.latest.versionId, hash: c.hash, files: c.local.length, bytes: totalBytes(c.local), side: opts.choice ? c.side : (c.rec || {}).side });
+  } else if (pick) {
+    // the .wcsbak-* copy next to the save is gone once a rented PC is reset, so the replaced save goes to the cloud first
+    if (c.state !== 'restore' && (await localFiles(account, appId)).length) await backup(token, appId, { account, kind: 'old' });
+    r = { action: 'restored', ...(await restore(token, appId, pick, { ...opts, account })) };
   }
-  if (local && local.mtime > cloud.mtime + 2000) return { action: 'skip', reason: 'local-newer', local, cloud };
-  // zip timestamps are 2-second DOS time, so "same" means newest mtimes within 2 s (the newest file may differ)
-  if (local && Math.abs(local.mtime - cloud.mtime) <= 2000) return { action: 'skip', reason: 'same', local, cloud };
-  const r = await restore(token, appId, latest.versionId, opts);
-  return { action: 'restored', ...r, local, cloud };
+  held.delete(String(appId));
+  return r;
 }
 
 // plain https helper (follows redirects); used for GitHub and the Steam store API
@@ -799,7 +928,7 @@ function shaderFiles(since, extra = []) {
   for (const n of names) { const s = path.join(LAD, n, 'Saved'); if (fs.existsSync(s)) add(s); } // Unreal: *.upipelinecache, Config
   return [...out].sort();
 }
-const zipList = async (zip) => (await run(TAR, ['-tf', zip])).stdout.split(/\r?\n/).filter((l) => l && !l.endsWith('/')).map((l) => l.replace(/\//g, '\\'));
+const zipList = async (zip) => (await run(TAR, ['-tf', path.basename(zip)], path.dirname(zip))).stdout.split(/\r?\n/).filter((l) => l && !l.endsWith('/')).map((l) => l.replace(/\//g, '\\'));
 
 // onProgress({ phase: zip|up|down|unzip, done, total, speed }) at most once a second; done = () => bytes so far
 function meter(phase, total, done, onProgress) {
@@ -820,7 +949,8 @@ async function shaderBackup(appId, { since = Date.now() - os.uptime() * 1000, fo
   if (!force && !all.length) return { action: 'skip', reason: 'not-enabled', gpu: key };
   if (!force && mine.length && (!marker || marker.versionId !== mine[0].versionId)) return { action: 'skip', reason: 'not-restored', gpu: key };
   // files the driver of another running app holds exclusively (Steam, the rental client) cannot be read: leave them out
-  const readable = (r) => { try { fs.closeSync(fs.openSync(path.join(LAD, r), 'r')); return true; } catch { return false; } };
+  // and so is a name tar cannot take from a list (a game's Saved folder may have one): it made the whole backup fail
+  const readable = (r) => { if (/[^ -~]/.test(r)) return false; try { fs.closeSync(fs.openSync(path.join(LAD, r), 'r')); return true; } catch { return false; } };
   const found = shaderFiles(since, marker && marker.gpu === key ? marker.files : []);
   const rels = found.filter(readable);
   if (!rels.length) return { action: 'skip', reason: 'no-files', gpu: key };
@@ -835,7 +965,7 @@ async function shaderBackup(appId, { since = Date.now() - os.uptime() * 1000, fo
     const raw = rels.reduce((s, r) => s + fs.statSync(path.join(LAD, r)).size, 0);
     // zip progress = compressed bytes so far vs raw size, so it ends below 100 % (cache files are mostly zeros)
     const mz = meter('zip', raw, () => { try { return fs.statSync(zip).size; } catch { return 0; } }, onProgress);
-    const r = await run(TAR, ['-a', '-cf', zip, '-C', LAD, '-T', list]).finally(() => mz.stop()); // straight from LOCALAPPDATA: no 6 GB staging copy
+    const r = await run(TAR, ['-a', '-cf', path.relative(LAD, zip), '-T', path.relative(LAD, list)], LAD).finally(() => mz.stop()); // straight from LOCALAPPDATA: no 6 GB staging copy
     // tar skips an unreadable file and still writes the zip; an incomplete pack must not replace the cloud version
     const n = fs.existsSync(zip) ? (await zipList(zip)).length : 0;
     if (n !== rels.length) throw new Error(`nén shader thiếu file (${n}/${rels.length}): ` + (r.stderr || (r.err && r.err.message) || '').slice(0, 200));
@@ -881,59 +1011,96 @@ async function shaderRestore(appId, { onProgress } = {}) {
     const files = await zipList(zip);
     if (onProgress) onProgress({ phase: 'unzip', done: 0, total: v.size, speed: 0 });
     // a cache file another running app holds open fails to extract; the rest still lands, so report instead of throw
-    const r = await run(TAR, ['-xf', zip, '-C', LAD]);
+    const r = await run(TAR, ['-xf', path.relative(LAD, zip)], LAD);
     writeMarker(appId, { gpu: key, versionId: v.versionId, files });
     return { gpu: key, versionId: v.versionId, files: files.length, bytes: v.size, warn: r.err ? (r.stderr || r.err.message).trim().split(/\r?\n/).slice(0, 3).join(' | ') : '' };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
 }
 
 /* ---------- watcher: back up when the game exits (wcs-watch.ps1) ---------- */
-// Watches EVERY running Steam app, not just the one launched from the library: the rented account owns many
-// games (13/10: Hellblade's account also has Uncharted). A game started from Steam itself gets sync on start
-// (game is still loading, saves are read later) and backup on exit, then the shader cache (opt-in, see above).
-let watcher = null;
-function startWatch(token, appId, opts, onEvent) {
-  stopWatch();
-  const synced = new Set(appId ? [String(appId)] : []); // launched app was synced before Steam started
-  const state = new Map(); // appId -> startedAt
-  let busy = false;
-  const timer = setInterval(async () => {
-    if (busy) return;
-    const hidden = opts.hidden ? opts.hidden() : [];
-    const now = new Set((await runningApps()).filter((id) => !hidden.includes(String(id))));
-    for (const id of now) if (!state.has(id)) {
-      state.set(id, Date.now());
-      onEvent({ type: 'game-start', appId: id });
-      if (!synced.has(id)) {
-        synced.add(id);
-        busy = true;
-        try { const r = await sync(token, id, opts); onEvent({ type: 'sync', ok: true, appId: id, ...r }); }
-        catch (e) { onEvent({ type: 'sync', ok: false, appId: id, error: String(e.message || e) }); }
-        busy = false;
-      }
-    }
-    for (const [id, startedAt] of state) if (!now.has(id)) {
-      state.delete(id);
-      const appId = id;
-      busy = true;
-      onEvent({ type: 'game-exit', appId });
-      await sleep(20000); // grace: let the game flush its save
-      let ok = false;
-      for (const delay of [0, 10000, 30000, 60000]) {
-        await sleep(delay);
-        try { const r = await backup(token, appId, opts); onEvent({ type: 'backup', ok: true, appId, ...r }); ok = true; break; }
-        catch (e) { onEvent({ type: 'backup', ok: false, appId, error: String(e.message || e) }); }
-      }
-      if (!ok) onEvent({ type: 'backup-giveup', appId });
-      try {
-        const r = await shaderBackup(appId, { since: startedAt - 60000, onStart: () => onEvent({ type: 'shader-start', appId }), onProgress: (p) => onEvent({ type: 'shader-progress', appId, ...p }) });
-        if (r.action !== 'skip' || r.reason === 'not-restored') onEvent({ type: 'shader', ok: true, appId, ...r });
-      } catch (e) { onEvent({ type: 'shader', ok: false, appId, error: String(e.message || e) }); }
-      busy = false;
-    }
-  }, 10000);
-  watcher = { appId, timer };
+// Runs while the user is logged in and watches EVERY running Steam app, not just the one launched from the library: the
+// rented account owns many games (13/10: Hellblade's account also has Uncharted). A game started from Steam itself is
+// only compared with the cloud (its save is in use, nothing is ever written under it); backup on exit, then the shader cache.
+let watcher = null; // { token, opts, onEvent, timer, stopping }
+const games = new Map(); // appId -> { state: running | backup | failed | shader, startedAt, account, side, saved, done }
+function startWatch(token, opts, onEvent) {
+  if (watcher) clearInterval(watcher.timer);
+  watcher = { token, opts, onEvent, timer: setInterval(poll, 10000) };
 }
-function stopWatch() { if (watcher) { clearInterval(watcher.timer); watcher = null; } }
+// logged out: no new games, but the ones being watched still get their backup
+function stopWatch() { if (watcher) watcher.stopping = true; }
 
-module.exports = { steamRoots, installedApps, cloudApps, runningApps, downloadVersion, activeAccount, resolveAccount, status, listVersions, backup, restore, sync, startWatch, stopWatch, steamRunning, gameRunning, gpuKey, shaderVersions, shaderFiles, shaderBackup, shaderRestore, getParallel, deleteVersion, deleteApp, expandManifestPath, steamIdRemapper, fetchVersion, expectedHash, verifyZip, ludusaviStage, parseLudusaviMapping, LUD_ID };
+let polling = null;
+const poll = () => polling || (polling = tick().catch((e) => console.warn('[wcs] watch', e)).finally(() => { polling = null; }));
+async function tick() {
+  const w = watcher;
+  if (!w) return;
+  const hidden = w.opts.hidden ? w.opts.hidden() : [];
+  let now = (await runningApps()).filter((id) => !hidden.includes(String(id)));
+  if (now.length && !(await steamRunning())) now = []; // a killed Steam leaves Running=1 behind
+  for (const id of now) {
+    const g = games.get(id);
+    if (g && g.state === 'running') g.saved = false;
+    if (w.stopping || (g && (g.state === 'running' || g.state === 'backup'))) continue;
+    // whoever is logged in while the game runs owns the save, also after an account switch later on
+    const started = { state: 'running', startedAt: Date.now(), account: await activeAccount(), side: held.delete(id) };
+    games.set(id, started);
+    w.onEvent({ type: 'game-start', appId: id });
+    if (!started.side) checkStarted(w, id, started); // side: the user already chose to play without sync
+  }
+  for (const [id, g] of games) if (g.state === 'running' && !now.includes(id)) finish(w, id, g);
+  if (w.stopping && !games.size) { clearInterval(w.timer); if (watcher === w) watcher = null; }
+}
+async function checkStarted(w, appId, g) {
+  try {
+    const { account } = await resolveAccount(appId, { account: g.account });
+    if (!account) return;
+    const c = await compare(w.token, appId, account);
+    const ok = c.state === 'no-cloud' || (c.state === 'keep' && c.options.length === 1);
+    if (!ok) {
+      g.side = true;
+      if (c.rec && c.rec.versionId === c.latest.versionId) writeBase(appId, account, null); // survives a launcher restart
+    } else if (c.hash && g.state === 'running') writeBase(appId, account, { versionId: c.latest.versionId, hash: c.hash, files: c.local.length, bytes: totalBytes(c.local), side: c.side });
+    w.onEvent({ type: 'sync', ok: true, appId, action: ok ? 'skip' : 'newer' });
+  } catch (e) { w.onEvent({ type: 'sync', ok: false, appId, error: String(e.message || e) }); }
+}
+async function backupOnce(w, appId, g) { // true = in the cloud, or nothing to save
+  try { const r = await backup(w.token, appId, { account: g.account, side: g.side }); w.onEvent({ type: 'backup', ok: true, appId, ...r }); return true; }
+  catch (e) { w.onEvent({ type: 'backup', ok: false, appId, error: String(e.message || e) }); return e.code === 'no-save'; }
+}
+// first delay = grace: let the game flush its save
+function finish(w, appId, g, delays = [20000, 10000, 30000, 60000]) {
+  g.state = 'backup';
+  w.onEvent({ type: 'game-exit', appId });
+  g.done = (async () => {
+    let ok = g.saved; // already backed up right before the launcher closed it
+    for (const d of ok ? [] : delays) { await sleep(d); if ((ok = await backupOnce(w, appId, g))) break; }
+    if (!ok) w.onEvent({ type: 'backup-giveup', appId });
+    g.state = ok ? 'shader' : 'failed';
+    return ok;
+  })();
+  g.all = g.done.then(async (ok) => {
+    try {
+      const r = await shaderBackup(appId, { since: g.startedAt - 60000, onStart: () => w.onEvent({ type: 'shader-start', appId }), onProgress: (p) => w.onEvent({ type: 'shader-progress', appId, ...p }) });
+      if (r.action !== 'skip' || r.reason === 'not-restored') w.onEvent({ type: 'shader', ok: true, appId, ...r });
+    } catch (e) { w.onEvent({ type: 'shader', ok: false, appId, error: String(e.message || e) }); }
+    if (ok && games.get(appId) === g) games.delete(appId);
+  });
+  return g.done;
+}
+// games that are running or whose backup is not finished -> [{ appId, state }]
+async function openGames() { await poll(); return [...games].map(([appId, g]) => ({ appId, state: g.state })); }
+// Get these games' saves into the cloud within ms -> true when all are. Never waits longer: an upload can stall for ages.
+async function finishBackups(appIds, ms) {
+  const w = watcher;
+  const all = Promise.all(appIds.map(async (id) => {
+    const g = games.get(id);
+    if (!g || !w) return true;
+    if (g.state === 'shader') return g.all.then(() => true);
+    if (g.state === 'running') return (g.saved = await backupOnce(w, id, g));
+    return g.state === 'failed' ? finish(w, id, g, [0]) : g.done;
+  }));
+  return Promise.race([all.then((r) => r.every(Boolean)), sleep(ms).then(() => false)]);
+}
+
+module.exports = { steamRoots, installedApps, cloudApps, runningApps, downloadVersion, activeAccount, accountByUsername, resolveAccount, status, listVersions, backup, restore, sync, hold, startWatch, stopWatch, openGames, finishBackups, steamRunning, gameRunning, gpuKey, shaderVersions, shaderFiles, shaderBackup, shaderRestore, getParallel, deleteVersion, deleteApp, expandManifestPath, steamIdRemapper, fetchVersion, unzip, expectedHash, verifyZip, ludusaviStage, parseLudusaviMapping, LUD_ID };

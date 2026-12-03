@@ -18,7 +18,7 @@ const walk = (d, rel = '') => fs.readdirSync(d, { withFileTypes: true }).forEach
 });
 walk(docs);
 fs.writeFileSync(path.join(stage, 'wcs.json'), JSON.stringify({ ext: [{ p: '<winDocuments>/dying light the beast/out', file: false }], appId, account: steamAcc, manual: true }));
-execFileSync(path.join(process.env.WINDIR, 'System32', 'tar.exe'), ['-a', '-cf', out, '-C', stage, '.']);
+execFileSync(path.join(process.env.WINDIR, 'System32', 'tar.exe'), ['-a', '--options', 'zip:hdrcharset=UTF-8', '-cf', out, '-C', stage, '.']);
 const list = execFileSync(path.join(process.env.WINDIR, 'System32', 'tar.exe'), ['-tf', out]).toString().trim().split('\n');
 console.log(list.filter((l) => !l.endsWith('/')).join('\n'));
 console.log('zip bytes:', fs.statSync(out).size, 'account:', steamAcc);

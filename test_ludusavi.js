@@ -12,6 +12,7 @@ const BOX = fs.mkdtempSync(path.join(os.tmpdir(), 'ludbox-'));
 const HOME = path.join(BOX, 'home'), STEAM = path.join(BOX, 'steam'), BASES = path.join(BOX, 'bases'), RAW = path.join(BOX, 'raw');
 for (const d of [HOME, path.join(STEAM, 'userdata'), BASES, RAW]) fs.mkdirSync(d, { recursive: true });
 process.env.WCS_STEAM_ROOT = STEAM; // seams in wcs.js
+process.env.LOCALAPPDATA = path.join(BOX, 'lad'); // the "based on version" records
 os.homedir = () => HOME;            // <home>/<winDocuments> resolve through os.homedir() at call time
 const r2 = require('./src/main/r2');
 const wcs = require('./src/main/wcs');
@@ -97,19 +98,21 @@ async function packList(appId, versionId) {
   console.log('account not in pack->', await rejects(wcs.restore(null, '2358720', wk.versionId, { remembered: '716090471' }), /không có tài khoản đang dùng/, 'multi-account pack, other account'));
   assert.strictEqual(walk(HOME).length + walk(STEAM).length + walk(BASES).length, 0, 'the three refusals wrote nothing');
 
-  // --- existing local save is kept, and auto sync never rolls a newer local save back ---
-  wipe();
+  // --- a local save of unknown origin is never replaced without asking ---
+  wipe(); fs.rmSync(process.env.LOCALAPPDATA, { recursive: true, force: true });
   const game = path.join(HOME, 'Documents', 'Shadow of the Tomb Raider'), mine = path.join(game, id64('716090471'), 'save1.dat');
   fs.mkdirSync(path.dirname(mine), { recursive: true }); fs.writeFileSync(mine, 'LOCAL NEWER');
   let s = await wcs.sync(null, '750920', { remembered: '716090471' });
-  assert.strictEqual(s.action, 'skip'); assert.strictEqual(s.reason, 'local-newer'); assert.strictEqual(fs.readFileSync(mine, 'utf8'), 'LOCAL NEWER');
-  console.log('sync, local newer  ->', s.action, s.reason, '(local save untouched)');
-  fs.utimesSync(mine, new Date(2020, 0, 1), new Date(2020, 0, 1)); // now older than the cloud pack
-  s = await wcs.sync(null, '750920', { remembered: '716090471' });
+  assert.strictEqual(s.action, 'ask'); assert.strictEqual(fs.readFileSync(mine, 'utf8'), 'LOCAL NEWER');
+  console.log('sync, unknown local->', s.action, s.options.map((o) => o.id).join(' / '), '(local save untouched)');
+  const kept = []; const noPut = r2.put;
+  r2.put = async (key) => { kept.push(key); }; // the replaced local save would go to the cloud first
+  s = await wcs.sync(null, '750920', { remembered: '716090471', choice: tr.versionId });
+  r2.put = noPut; assert(kept.length === 1 && /\/old-/.test(kept[0]));
   assert.strictEqual(s.action, 'restored'); assert.strictEqual(s.files, 8); assert.strictEqual(fs.statSync(mine).size, 98777);
   const bak = fs.readdirSync(path.dirname(game)).find((n) => /^Shadow of the Tomb Raider\.wcsbak-\d{14}$/.test(n));
   assert(bak && fs.readFileSync(path.join(path.dirname(game), bak, id64('716090471'), 'save1.dat'), 'utf8') === 'LOCAL NEWER', 'previous local folder kept as .wcsbak-*');
-  console.log('sync, local older  ->', s.action, s.files, 'files; previous local kept in', bak);
+  console.log('user picked cloud  ->', s.action, s.files, 'files; previous local kept in', bak);
   s = await wcs.sync(null, '750920', { remembered: '716090471' });
   assert.strictEqual(s.action, 'skip');
   console.log('sync again         ->', s.action, s.reason);

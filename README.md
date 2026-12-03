@@ -23,6 +23,23 @@ BỎ QUA play-request/lock_online → không dính giới hạn "10 người ch�
 mở vẫn sync save (WCS) như luồng thuê và bật watcher backup khi thoát game. Game chưa cấu hình
 hoặc không sở hữu thì vẫn chạy luồng thuê cũ. Để trống username rồi Lưu = xoá tài khoản.
 
+Quy tắc save (v0.4.2)
+---------------------
+Mục tiêu: không mất tiến trình thật, không để save mới/trống thay save thật.
+- Mỗi máy + account + game ghi lại save trên máy dựa trên bản cloud nào
+  (%LOCALAPPDATA%\WeebooLauncher\save-<appid>.json). Không so ngày sửa file nữa. Khi bấm Chơi:
+  máy chưa có save → tự tải về; dựa trên bản mới nhất → giữ; bản cũ chưa chơi thêm → tự cập nhật; còn lại → HỎI
+  (có ngày và dung lượng), bản bị thay được giữ lại trên cloud (old-*).
+- Sync lỗi → hỏi Thử lại / Vẫn chơi / Huỷ, không tự mở game.
+- Lần chơi không dựa trên bản mới nhất (vẫn chơi khi sync lỗi, mở game từ Steam khi cloud có save khác) được sao lưu
+  thành bản riêng side-*: máy khác không tự tải về, lần bấm Chơi sau launcher hỏi dùng bản nào.
+- Watcher chạy suốt khi đã đăng nhập (không cần bấm Chơi) và không bao giờ ghi save khi Steam đang chạy.
+- Nút X ẩn xuống khay. Thoát hẳn ở menu khay; đang chơi hoặc chưa sao lưu xong thì có cảnh báo.
+- Mở game khác: chờ sao lưu xong game trước (tối đa 3 phút rồi hỏi) mới tắt Steam.
+- Tên file tiếng Việt, Trung... được giữ nguyên: tar.exe nén với tên UTF-8, launcher tự giải nén (tar.exe đổi dấu khi
+  giải nén, hai save có thể đè nhau).
+Test: node test_saves.js (Steam, registry, R2, Electron đều giả lập; chạy được khi đang chơi game).
+
 Tính năng mới v0.2
 ------------------
 1. LUỒNG CHƠI THẬT: nút Chơi gọi play-request (post_id + hwid),
@@ -37,16 +54,15 @@ Tính năng mới v0.2
    ánh xạ ext/<i> → placeholder nên khôi phục được trên máy/user khác), API riêng
    https://weeboo-cloud-save.onrender.com (Bearer = JWT WeePlay), kho
    steam-<appid>, không bao giờ xoá version.
-   - Trước khi Chơi: sync (Steam đang đóng) — trên máy cũ hơn cloud thì tải
-     bản mới nhất, kiểm size+sha256, sao lưu remote → remote.bak-*, ghi đè,
-     gỡ remotecache.vdf. Máy mới chưa biết account: đăng nhập Steam 1 lần
-     để đọc ActiveUser rồi mới sync. Steam hỏi Cloud Conflict → chọn LOCAL.
+   - Trước khi Chơi: sync (Steam đang đóng), xem mục "Quy tắc save" bên dưới. Khi ghi: kiểm size+sha256, sao lưu
+     remote → *.wcsbak-*, ghi đè, gỡ remotecache.vdf. Steam hỏi Cloud Conflict → chọn LOCAL.
    - Sau khi game thoát (reg Apps\<appid>\Running 1→0): chờ 20s, nén remote
      (Compress-Archive), upload multipart baseVersion=latest, retry 10/30/60s.
    - Tab Lưu trữ đám mây: mọi game Steam trong thư viện, account/thư mục/số file trên máy, danh sách version
      (createdAtUtc, size), nút Sao lưu / Khôi phục từng bản.
-   - Account dò theo thứ tự: reg ActiveUser → loginusers.vdf theo username →
-     settings.steamAccounts → thư mục userdata duy nhất có <appid>.
+   - Account: có username thì CHỈ dùng account mà chính Steam ghi cho username đó (config\loginusers.vdf hoặc
+     config.vdf); chưa có thì đăng nhập Steam 1 lần để biết. Không có username: account đang đăng nhập → account
+     thấy gần nhất → thư mục userdata duy nhất có <appid>. settings.steamAccounts cũ có thể sai, không dùng nữa.
    Test: npx electron test_wcs.js (appId giả 999999, Steam phải đóng).
 3. THÔNG BÁO: chuông trên titlebar, badge số chưa đọc, panel danh sách,
    click từng mục = mark-read, nút Đọc tất cả (mark-all-read).
@@ -162,7 +178,7 @@ API (có phân trang cursor), không bao giờ xoá. Restore kiểm size + sha25
 Nhiều game trên một tài khoản thuê (15/10): watcher theo dõi MỌI app Steam đang chạy
 (reg Apps\<id>\Running=1 qua runningApps), không chỉ game bấm Chơi. Game mở từ Steam →
 sync save + restore shader lúc khởi động, backup khi thoát. Ô chọn tab Lưu trữ đám mây
-có thêm game đã cài trên máy (appmanifest_*.acf, tên "· Steam"). Test: npx electron test_watch.js.
+có thêm game đã cài trên máy (appmanifest_*.acf, tên "· Steam"). Test: node test_saves.js.
 Kho Blob bị khoá 17/10 (hết hạn mức 1 GB free: store_suspended, cả đọc lẫn ghi 403).
 Nguồn dự phòng: GitHub Release "saves" chứa gói save đóng tay bằng pack_manual_save.js,
 tên steam-<appid>-manual-<YYYYMMDD>Z-<sha8>.zip; listVersions/downloadVersion đọc thêm
