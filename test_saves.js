@@ -131,9 +131,12 @@ function makeWorld() {
   w.cloudDir = (app, d, zip, hoursAgo = 24) => {
     fs.rmSync(zip, { force: true });
     cp.execFileSync(path.join(process.env.WINDIR, 'System32', 'tar.exe'), ['-a', '-cf', zip, '-C', d, '.']);
-    const sha = require('crypto').createHash('sha256').update(fs.readFileSync(zip)).digest('hex').slice(0, 8);
+    return w.cloudZip(app, fs.readFileSync(zip), hoursAgo);
+  };
+  w.cloudZip = (app, body, hoursAgo = 24) => {
+    const sha = require('crypto').createHash('sha256').update(body).digest('hex').slice(0, 8);
     const id = new Date(Date.now() - hoursAgo * 3600e3).toISOString().replace(/[-:.]/g, '').slice(0, 18) + 'Z-' + sha;
-    const f = path.join(BIN, 'seed' + w.store.size); fs.copyFileSync(zip, f);
+    const f = path.join(BIN, 'seed' + w.store.size); fs.writeFileSync(f, body);
     w.store.set(`users/639/games/steam-${app}/versions/${id}.zip`, f);
     return id;
   };
@@ -164,6 +167,20 @@ function makeWorld() {
 
 const REAL = { slot1: 'REAL PROGRESS '.repeat(200), slot2: 'REAL PROGRESS TOO '.repeat(200) };
 const FRESH = { slot1: 'fresh' };
+const NAMES = Object.fromEntries(['L\u1ef1u.sav', 'L\u01b0\u0323u.sav', 'L\u01b0u.sav', '存档一.sav', '存档二.sav', 'Сейв.sav', 'café.sav', '😀.sav', 'thư mục/존재.sav', 'plain.sav'].map((n) => [n, 'content of ' + n]));
+// a stored zip with the names exactly as given: [[name bytes, flags]]
+function rawZip(list) {
+  const local = [], central = []; let off = 0;
+  for (const [name, flags] of list) {
+    const h = Buffer.alloc(30), c = Buffer.alloc(46), d = Buffer.from('x');
+    h.writeUInt32LE(0x04034b50); h.writeUInt16LE(20, 4); h.writeUInt16LE(flags, 6); h.writeUInt16LE(0x5c21, 12); h.writeUInt32LE(require('zlib').crc32(d), 14); h.writeUInt32LE(1, 18); h.writeUInt32LE(1, 22); h.writeUInt16LE(name.length, 26);
+    c.writeUInt32LE(0x02014b50); c.writeUInt16LE(20, 4); h.copy(c, 6, 4, 30); c.writeUInt32LE(off, 42);
+    local.push(h, name, d); central.push(c, name); off += 31 + name.length;
+  }
+  const cd = Buffer.concat(central), e = Buffer.alloc(22);
+  e.writeUInt32LE(0x06054b50); e.writeUInt16LE(list.length, 8); e.writeUInt16LE(list.length, 10); e.writeUInt32LE(cd.length, 12); e.writeUInt32LE(off, 16);
+  return Buffer.concat([...local, cd, e]);
+}
 const put = (w, acc, files, app = APP) => { for (const [k, v] of Object.entries(files)) w.save(acc, app, k, v); };
 const same = (w, acc, files, app = APP) => { for (const [k, v] of Object.entries(files)) assert.strictEqual(w.read(acc, app, k), v, `${k} of account ${acc}`); };
 const clickTray = (w) => w.tray.filter((x) => x.click).pop().click();
@@ -383,6 +400,39 @@ const cases = {
   async 'next-game-previous-has-no-save'(w) { // nothing to lose: no questions
     w.knows('alice'); await w.boot(); await w.play(); await w.started(); w.flags.delete(APP);
     const r = await w.play('alice', OTHER_APP); assert.ok(r.ok); assert.strictEqual(w.asked.length, 0);
+  },
+
+  // --- file names (real tar.exe) ---
+  async 'names-survive-a-round-trip'(w) { // same letters, composed and as the Windows Vietnamese keyboard types them, are two names
+    w.knows('alice'); await w.boot(); await w.play(); await w.started();
+    put(w, A, NAMES); await w.exit();
+    w.steam = false; w.wipe(); await w.play('bob');
+    assert.deepStrictEqual(fs.readdirSync(path.join(w.STEAM, 'userdata', B, APP, 'remote'), { recursive: true }).length, Object.keys(NAMES).length + 1);
+    same(w, B, NAMES);
+  },
+  async 'names-user-folder'(w) { // Windows user "Nhật": %TEMP% is inside that folder
+    process.env.TEMP = process.env.TMP = path.join(w.BOX, 'Nhật 存'); fs.mkdirSync(process.env.TEMP);
+    w.knows('alice'); w.cloud(APP, REAL); await w.boot(); await w.play(); same(w, A, REAL);
+    await w.started(); w.save(A, APP, 'slot1', 'MORE ' + REAL.slot1); await w.exit();
+    assert.strictEqual(w.main(APP).slot1, 'MORE ' + REAL.slot1);
+  },
+  async 'names-in-packs-of-other-tools'(w) {
+    w.knows('alice'); await w.boot();
+    const cases = [ // [bytes of the name, zip flags, name on disk]
+      [[Buffer.from('remote/Lưu.sav'), 2048, 'Lưu.sav'], [Buffer.from('remote/存档.sav'), 2048, '存档.sav']], // Go, .NET, Ludusavi
+      [[Buffer.from('remote/Lưu.sav'), 0, 'Lưu.sav'], [Buffer.from('remote\\存档.sav'), 0, '存档.sav']], // UTF-8 without saying so
+      [[Buffer.from('remote/a?b.sav'), 0, 'a_b.sav']], // launcher up to 0.4.1
+      [[Buffer.from([...Buffer.from('remote/caf'), 0x82]), 0, 'café']], // the system code page (437 and 850 agree on é)
+    ];
+    for (const c of cases) {
+      w.wipe(); const id = w.cloudZip(APP, rawZip(c));
+      const r = await w.call('wcs:restore', { token: 'tok', appId: APP, versionId: id, username: 'alice' });
+      assert.ok(r.ok, r.error); assert.deepStrictEqual(fs.readdirSync(path.join(w.STEAM, 'userdata', A, APP, 'remote')).sort(), c.map((x) => x[2]).sort());
+    }
+    for (const bad of ['remote/../../../evil', '/evil', 'C:/evil', 'remote/a:b']) {
+      const r = await w.call('wcs:restore', { token: 'tok', appId: APP, versionId: w.cloudZip(APP, rawZip([[Buffer.from(bad), 2048], [Buffer.from('remote/ok'), 2048]])), username: 'alice' });
+      assert.ok(!r.ok, bad + ' refused'); assert.strictEqual(w.read(A, APP, 'ok'), null);
+    }
   },
 
   // --- old cloud formats ---

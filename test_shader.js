@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const LAD = fs.mkdtempSync(path.join(os.tmpdir(), 'lad-'));
+const LAD = fs.mkdtempSync(path.join(os.tmpdir(), 'lad-Nhật-'));
 process.env.LOCALAPPDATA = LAD; // wcs.js reads it at load
 const r2 = require('./src/main/r2');
 const wcs = require('./src/main/wcs');
@@ -37,6 +37,8 @@ put('ProjectPBZ\\Saved\\PBZCrashes\\metadata', 'crash');
   const since = Date.now() - 60000;
   const want = ['D3DSCache\\8d45\\x.dxcache', 'NVIDIA\\DXCache\\0002a938e20dbc89.nvph', 'ProjectPBZ\\Saved\\Config\\Windows\\GameUserSettings.ini', 'ProjectPBZ\\Saved\\ProjectPBZ_PCD3D_SM6.upipelinecache'];
   assert.deepStrictEqual(wcs.shaderFiles(since), want, 'old files, saves, logs and crashes stay out');
+
+  put('Trò chơi/Saved/x.ini', 'tar cannot take this name from a list: left out, the rest still goes up');
 
   const appId = '999999';
   assert.strictEqual((await wcs.shaderBackup(appId, { since })).reason, 'not-enabled', 'auto upload waits for the manual opt-in');

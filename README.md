@@ -36,6 +36,8 @@ Mục tiêu: không mất tiến trình thật, không để save mới/trống 
 - Watcher chạy suốt khi đã đăng nhập (không cần bấm Chơi) và không bao giờ ghi save khi Steam đang chạy.
 - Nút X ẩn xuống khay. Thoát hẳn ở menu khay; đang chơi hoặc chưa sao lưu xong thì có cảnh báo.
 - Mở game khác: chờ sao lưu xong game trước (tối đa 3 phút rồi hỏi) mới tắt Steam.
+- Tên file tiếng Việt, Trung... được giữ nguyên: tar.exe nén với tên UTF-8, launcher tự giải nén (tar.exe đổi dấu khi
+  giải nén, hai save có thể đè nhau).
 Test: node test_saves.js (Steam, registry, R2, Electron đều giả lập; chạy được khi đang chơi game).
 
 Tính năng mới v0.2

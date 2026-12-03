@@ -7,22 +7,72 @@ const path = require('path');
 const os = require('os');
 const https = require('https');
 const crypto = require('crypto');
+const zlib = require('zlib');
+const { promisify } = require('util');
 const { execFile } = require('child_process');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const run = (cmd, args) => new Promise((resolve) =>
-  execFile(cmd, args, { windowsHide: true, maxBuffer: 16 << 20 }, (err, stdout, stderr) =>
+const run = (cmd, args, cwd) => new Promise((resolve) =>
+  execFile(cmd, args, { cwd, windowsHide: true, maxBuffer: 16 << 20 }, (err, stdout, stderr) =>
     resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })));
 // bsdtar ships with Windows 10+; Compress-Archive dies at 2 GB ("Stream was too long", 13/10)
 const TAR = process.env.WCS_TAR || path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'tar.exe'); // WCS_TAR: test seam, the dev box (Windows Lite) has no bsdtar
+// tar.exe and file names outside the system code page (3/12): it cannot open such a path from its command line (the user
+// folder may have one), so it runs inside the folder and gets plain relative names. It packs names as "_" unless told to
+// use UTF-8, and rewrites accents when it extracts, so two saves could end up as one: zips are read here instead.
 async function zipDir(stage, zip) {
-  const r = await run(TAR, ['-a', '-cf', zip, '-C', stage, '.']);
-  if (!fs.existsSync(zip) || !fs.statSync(zip).size) throw new Error('nén thất bại: ' + (r.stderr || r.stdout || (r.err && r.err.message) || '').slice(0, 200));
+  const dir = path.dirname(zip);
+  const r = await run(TAR, ['-a', '--options', 'zip:hdrcharset=UTF-8', '-cf', path.basename(zip), '-C', path.relative(dir, stage), '.'], dir);
+  const why = (r.stderr || r.stdout || (r.err && r.err.message) || '').slice(0, 200);
+  if (!fs.existsSync(zip) || !fs.statSync(zip).size) throw new Error('nén thất bại: ' + why);
+  const packed = zipEntries(fs.readFileSync(zip));
+  const names = packed && new Set(packed.map((e) => path.normalize(e.name)));
+  const lost = names && walk(stage).find((f) => !names.has(f.rel));
+  if (lost) throw new Error(`nén thiếu file "${lost.rel}": ${why}`);
 }
+
+// What a zip holds, names exactly as packed. null = only tar can read it (names in the system code page, zip64, encryption,
+// other compression). Names are UTF-8 whenever they are valid UTF-8, flagged or not.
+function zipEntries(b) {
+  const end = b.lastIndexOf('PK\x05\x06', undefined, 'latin1');
+  if (end < 0) return null;
+  const out = [];
+  let p = b.readUInt32LE(end + 16);
+  for (let n = b.readUInt16LE(end + 10); n > 0; n--) {
+    if (p + 46 > end || b.readUInt32LE(p) !== 0x02014b50) return null;
+    const method = b.readUInt16LE(p + 10), size = b.readUInt32LE(p + 20), extraAt = p + 46 + b.readUInt16LE(p + 28), next = extraAt + b.readUInt16LE(p + 30);
+    if (b.readUInt16LE(p + 8) & 1 || ![0, 8, 93].includes(method) || size === 0xffffffff) return null;
+    let name;
+    try { name = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(b.subarray(p + 46, extraAt)); } catch { return null; }
+    const t = b.readUInt16LE(p + 12), d = b.readUInt16LE(p + 14);
+    let time = new Date(1980 + (d >> 9), ((d >> 5) & 15) - 1, d & 31, t >> 11, (t >> 5) & 63, (t & 31) * 2);
+    for (let x = extraAt; x + 9 <= next; x += 4 + b.readUInt16LE(x + 2)) if (b.readUInt16LE(x) === 0x5455 && b[x + 4] & 1) time = new Date(b.readInt32LE(x + 5) * 1000);
+    out.push({ name: name.replace(/\\/g, '/'), method, size, crc: b.readUInt32LE(p + 16), at: b.readUInt32LE(p + 42), time });
+    p = next + b.readUInt16LE(p + 32);
+  }
+  return p === end ? out : null;
+}
+const UNPACK = { 0: async (d) => d, 8: promisify(zlib.inflateRaw), 93: promisify(zlib.zstdDecompress) }; // 93: Ludusavi
 async function unzip(zip, dest) {
   fs.mkdirSync(dest, { recursive: true });
-  const r = await run(TAR, ['-xf', zip, '-C', dest]);
-  if (r.err) throw new Error('giải nén thất bại: ' + (r.stderr || r.err.message).slice(0, 200));
+  const b = fs.readFileSync(zip), entries = zipEntries(b);
+  if (!entries) {
+    const dir = path.dirname(zip);
+    const r = await run(TAR, ['-xf', path.basename(zip), '-C', path.relative(dir, dest)], dir);
+    if (r.err) throw new Error('giải nén thất bại: ' + (r.stderr || r.err.message).slice(0, 200));
+    return;
+  }
+  for (const e of entries) {
+    if (/:|^\/|(^|\/)\.\.(\/|$)/.test(e.name)) throw new Error(`giải nén thất bại: đường dẫn không hợp lệ "${e.name}"`);
+    const to = path.join(dest, e.name.replace(/[?*"<>|]/g, '_')); // "?": what launchers up to 0.4.1 packed
+    if (e.name.endsWith('/')) { fs.mkdirSync(to, { recursive: true }); continue; }
+    const start = e.at + 30 + b.readUInt16LE(e.at + 26) + b.readUInt16LE(e.at + 28);
+    const body = await UNPACK[e.method](b.subarray(start, start + e.size));
+    if (zlib.crc32(body) !== e.crc) throw new Error(`giải nén thất bại: "${e.name}" bị hỏng`);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.writeFileSync(to, body);
+    fs.utimesSync(to, e.time, e.time);
+  }
 }
 
 /* ---------- registry / steam ---------- */
@@ -878,7 +928,7 @@ function shaderFiles(since, extra = []) {
   for (const n of names) { const s = path.join(LAD, n, 'Saved'); if (fs.existsSync(s)) add(s); } // Unreal: *.upipelinecache, Config
   return [...out].sort();
 }
-const zipList = async (zip) => (await run(TAR, ['-tf', zip])).stdout.split(/\r?\n/).filter((l) => l && !l.endsWith('/')).map((l) => l.replace(/\//g, '\\'));
+const zipList = async (zip) => (await run(TAR, ['-tf', path.basename(zip)], path.dirname(zip))).stdout.split(/\r?\n/).filter((l) => l && !l.endsWith('/')).map((l) => l.replace(/\//g, '\\'));
 
 // onProgress({ phase: zip|up|down|unzip, done, total, speed }) at most once a second; done = () => bytes so far
 function meter(phase, total, done, onProgress) {
@@ -899,7 +949,8 @@ async function shaderBackup(appId, { since = Date.now() - os.uptime() * 1000, fo
   if (!force && !all.length) return { action: 'skip', reason: 'not-enabled', gpu: key };
   if (!force && mine.length && (!marker || marker.versionId !== mine[0].versionId)) return { action: 'skip', reason: 'not-restored', gpu: key };
   // files the driver of another running app holds exclusively (Steam, the rental client) cannot be read: leave them out
-  const readable = (r) => { try { fs.closeSync(fs.openSync(path.join(LAD, r), 'r')); return true; } catch { return false; } };
+  // and so is a name tar cannot take from a list (a game's Saved folder may have one): it made the whole backup fail
+  const readable = (r) => { if (/[^ -~]/.test(r)) return false; try { fs.closeSync(fs.openSync(path.join(LAD, r), 'r')); return true; } catch { return false; } };
   const found = shaderFiles(since, marker && marker.gpu === key ? marker.files : []);
   const rels = found.filter(readable);
   if (!rels.length) return { action: 'skip', reason: 'no-files', gpu: key };
@@ -914,7 +965,7 @@ async function shaderBackup(appId, { since = Date.now() - os.uptime() * 1000, fo
     const raw = rels.reduce((s, r) => s + fs.statSync(path.join(LAD, r)).size, 0);
     // zip progress = compressed bytes so far vs raw size, so it ends below 100 % (cache files are mostly zeros)
     const mz = meter('zip', raw, () => { try { return fs.statSync(zip).size; } catch { return 0; } }, onProgress);
-    const r = await run(TAR, ['-a', '-cf', zip, '-C', LAD, '-T', list]).finally(() => mz.stop()); // straight from LOCALAPPDATA: no 6 GB staging copy
+    const r = await run(TAR, ['-a', '-cf', path.relative(LAD, zip), '-T', path.relative(LAD, list)], LAD).finally(() => mz.stop()); // straight from LOCALAPPDATA: no 6 GB staging copy
     // tar skips an unreadable file and still writes the zip; an incomplete pack must not replace the cloud version
     const n = fs.existsSync(zip) ? (await zipList(zip)).length : 0;
     if (n !== rels.length) throw new Error(`nén shader thiếu file (${n}/${rels.length}): ` + (r.stderr || (r.err && r.err.message) || '').slice(0, 200));
@@ -960,7 +1011,7 @@ async function shaderRestore(appId, { onProgress } = {}) {
     const files = await zipList(zip);
     if (onProgress) onProgress({ phase: 'unzip', done: 0, total: v.size, speed: 0 });
     // a cache file another running app holds open fails to extract; the rest still lands, so report instead of throw
-    const r = await run(TAR, ['-xf', zip, '-C', LAD]);
+    const r = await run(TAR, ['-xf', path.relative(LAD, zip)], LAD);
     writeMarker(appId, { gpu: key, versionId: v.versionId, files });
     return { gpu: key, versionId: v.versionId, files: files.length, bytes: v.size, warn: r.err ? (r.stderr || r.err.message).trim().split(/\r?\n/).slice(0, 3).join(' | ') : '' };
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
@@ -1052,4 +1103,4 @@ async function finishBackups(appIds, ms) {
   return Promise.race([all.then((r) => r.every(Boolean)), sleep(ms).then(() => false)]);
 }
 
-module.exports = { steamRoots, installedApps, cloudApps, runningApps, downloadVersion, activeAccount, accountByUsername, resolveAccount, status, listVersions, backup, restore, sync, hold, startWatch, stopWatch, openGames, finishBackups, steamRunning, gameRunning, gpuKey, shaderVersions, shaderFiles, shaderBackup, shaderRestore, getParallel, deleteVersion, deleteApp, expandManifestPath, steamIdRemapper, fetchVersion, expectedHash, verifyZip, ludusaviStage, parseLudusaviMapping, LUD_ID };
+module.exports = { steamRoots, installedApps, cloudApps, runningApps, downloadVersion, activeAccount, accountByUsername, resolveAccount, status, listVersions, backup, restore, sync, hold, startWatch, stopWatch, openGames, finishBackups, steamRunning, gameRunning, gpuKey, shaderVersions, shaderFiles, shaderBackup, shaderRestore, getParallel, deleteVersion, deleteApp, expandManifestPath, steamIdRemapper, fetchVersion, unzip, expectedHash, verifyZip, ludusaviStage, parseLudusaviMapping, LUD_ID };
