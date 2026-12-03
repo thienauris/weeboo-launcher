@@ -90,14 +90,16 @@ Tự đăng nhập + cài một dòng trên máy thuê
 ----------------------------------------
 settings.json có khoá `autoLogin: {username, password}` → lúc khởi động, nếu chưa
 có token thì app tự gọi jwt-auth/token và vào thẳng "Game của tôi".
-`setup-launcher.ps1` (gist thienauris/9b71879c…, exe ở GitHub Release
-thienauris/weeboo-launcher v0.2 VÀ Vercel Blob store `weeboo-launcher-cdn` (team PinguIQ, sin1, nguồn ưu tiên);
-cập nhật: `gh release upload v0.2 dist/WeebooLauncher-Portable.exe --clobber`, upload lại Blob bằng
-@vercel/blob put (token = env BLOB_READ_WRITE_TOKEN của project pinguiq-admin), đổi `$ExeSha` trong script
-và `gh gist edit 9b71879c9d7c5fae20e2da3163f1f197 -f setup-launcher.ps1 setup-launcher.ps1`): tải exe
-về C:\wcs (đổi `$ExeUrl` thành nơi bạn host file exe ~100MB), ghi autoLogin vào
-%APPDATA%\Weeboo Launcher\settings.json (bỏ authToken cũ vì DPAPI theo máy),
-rồi mở app. Test: `node test_autologin.js`.
+`setup-launcher.ps1` (cũng nằm ở gist thienauris/9b71879c…) cài bản **MyGo** (thư mục `mygo/`, exe ~15 MB), không còn
+cài bản Electron. Trên máy thuê mở PowerShell và chạy:
+
+    irm https://gist.githubusercontent.com/thienauris/9b71879c9d7c5fae20e2da3163f1f197/raw/setup-launcher.ps1 | iex
+
+Script tải exe từ GitHub Release `mygo-0.1` về C:\wcs, kiểm SHA256, ghi autoLogin vào
+%APPDATA%\Weeboo Launcher\settings.json, xoá đăng nhập cũ của bản MyGo rồi mở app.
+Ra bản mới: tạo release với exe mới, đổi `$ExeUrls` và `$ExeSha` trong script, rồi
+`gh gist edit 9b71879c9d7c5fae20e2da3163f1f197 -f setup-launcher.ps1 setup-launcher.ps1`.
+Test: `node test_autologin.js`.
 
 Xoá bản lưu trên đám mây (từ 29/10)
 -----------------------------------
