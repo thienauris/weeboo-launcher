@@ -70,7 +70,7 @@ func setup(t *testing.T) (*Launcher, *mockserver.Server, *fakeSteam) {
 	s := mockserver.Start()
 	t.Cleanup(s.Close)
 	f := &fakeSteam{}
-	store := &mocksaves.Dir{Path: t.TempDir()}
+	store := &mocksaves.Dir{Path: tempDir(t)}
 	l := newLauncher(environment{
 		steam: f, secrets: memSecrets{}, hwid: "HW", speed: 1000, other: func() bool { return false },
 		urls:  endpoints{api: s.URL + "/api", jwt: s.URL + "/token", bot: s.URL + "/get-steam-session", botPlain: s.URL + "/plain/get-steam-session"},

@@ -31,6 +31,9 @@ const (
 	alice, bob    = "1001", "1002" // userdata account ids
 )
 
+// 50 times faster, the real 3 minutes are too short for a backup on a busy machine.
+func init() { backupWait = time.Hour }
+
 type saves map[string]string
 
 var (
@@ -41,12 +44,13 @@ var (
 
 // world is the simulated machine. It is also its Steam.
 type world struct {
-	t    *testing.T
-	l    *Launcher
-	dir  string
-	r2   *mocksaves.Dir
-	env  environment
-	stop chan struct{}
+	t   *testing.T
+	l   *Launcher
+	dir string
+	r2  *mocksaves.Dir
+	env environment
+
+	logins sync.WaitGroup // that Steam is still busy with
 
 	mu                       sync.Mutex
 	running, otherOpen       bool
@@ -54,6 +58,7 @@ type world struct {
 	active, autoLogin        string
 	apps                     map[string]bool
 	log                      []string
+	uploadsAtKill            []int // how many uploads were done each time Steam was closed
 	events                   []wcs.Event
 	asked                    []string
 	answers                  []string
@@ -61,9 +66,28 @@ type world struct {
 	onGame                   func()
 }
 
+// tempDir is t.TempDir for a launcher, whose last background work may still have
+// a file open when the test ends.
+func tempDir(t *testing.T) string {
+	dir, err := os.MkdirTemp("", "weeboo-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		for range 100 {
+			if err = os.RemoveAll(dir); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Error(err)
+	})
+	return dir
+}
+
 func machine(t *testing.T) *world {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := tempDir(t)
 	w := &world{t: t, dir: dir, r2: &mocksaves.Dir{Path: filepath.Join(dir, "r2")}, apps: map[string]bool{}}
 	for _, d := range []string{"r2", `steam\userdata`, `steam\config`, "lad"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
@@ -117,7 +141,12 @@ func (w *world) boot() *world {
 	w.l.watch.Watch(true)
 	done := make(chan struct{})
 	go func() { w.l.watch.Run(); close(done) }()
-	w.t.Cleanup(func() { w.l.closing(); <-done; time.Sleep(50 * time.Millisecond) })
+	w.t.Cleanup(func() {
+		w.l.closing()
+		w.r2.Break(true, false)
+		<-done
+		w.logins.Wait()
+	})
 	return w
 }
 
@@ -154,7 +183,10 @@ func (w *world) RunningApps() []string {
 	defer w.mu.Unlock()
 	return slices.Collect(maps.Keys(w.apps))
 }
-func (w *world) Kill()                 { w.set(func() { w.log = append(w.log, "kill"); w.running = false }) }
+func (w *world) Kill() {
+	n := len(w.r2.Puts())
+	w.set(func() { w.log, w.uploadsAtKill, w.running = append(w.log, "kill"), append(w.uploadsAtKill, n), false })
+}
 func (w *world) SetAutoLogin(u string) { w.set(func() { w.autoLogin = u }) }
 func (w *world) AutoLogin() string     { w.mu.Lock(); defer w.mu.Unlock(); return w.autoLogin }
 func (w *world) ClearActiveUser()      { w.set(func() { w.active = "" }) }
@@ -173,7 +205,7 @@ func (w *world) Launch(_ string, args []string) error {
 		w.running = true
 		clear(w.apps)
 	})
-	go func() {
+	w.logins.Go(func() {
 		time.Sleep(60 * time.Millisecond)
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -190,7 +222,7 @@ func (w *world) Launch(_ string, args []string) error {
 				w.onGame()
 			}
 		}
-	}()
+	})
 	return nil
 }
 
@@ -740,23 +772,14 @@ func TestQuitBackupFails(t *testing.T) { // never hangs, never quits behind the 
 
 /* ---------- bug 6: starting another game ---------- */
 
-// uploadedBeforeKill returns a check that the save of app was uploaded before Steam was closed.
-func (w *world) uploadedBeforeKill() func() {
-	w.set(func() { w.log = nil })
-	done := make(chan struct{})
-	uploaded := false
-	go func() {
-		defer close(done)
-		for w.did("kill") < 0 {
-			uploaded = len(w.r2.Puts()) > 0
-			time.Sleep(time.Millisecond)
-		}
-	}()
-	return func() {
-		w.t.Helper()
-		if <-done; !uploaded {
-			w.t.Error("Steam was closed before the upload")
-		}
+// uploadedBeforeKill checks that Steam was closed twice: for the first game, and
+// for the next one only after the first one's save was in the cloud.
+func (w *world) uploadedBeforeKill() {
+	w.t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !slices.Equal(w.uploadsAtKill, []int{0, 1}) {
+		w.t.Errorf("uploads done each time Steam was closed: %v, want [0 1]", w.uploadsAtKill)
 	}
 }
 
@@ -765,12 +788,11 @@ func TestNextGameWaitsForBackup(t *testing.T) {
 	w.play("alice")
 	w.started(0, app)
 	w.save(alice, app, progress)
-	check := w.uploadedBeforeKill()
 	w.set(func() { delete(w.apps, app) }) // it exits, and the next game is started right away
 	if err := w.tryPlay("alice", otherApp); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	w.uploadedBeforeKill()
 	w.mainIs(app, progress)
 	if n := w.l.News(0); !slices.ContainsFunc(n, func(n News) bool { return strings.Contains(n.Text, "vui lòng chờ") }) {
 		t.Error("the user is not told:", n)
@@ -787,11 +809,10 @@ func TestNextGamePreviousStillRunning(t *testing.T) {
 		t.Error("the running game was killed", err)
 	}
 	w.set(func() { w.answers = []string{"Đóng game"} })
-	check := w.uploadedBeforeKill()
 	if err := w.tryPlay("alice", otherApp); err != nil {
 		t.Fatal(err)
 	}
-	check()
+	w.uploadedBeforeKill()
 	w.mainIs(app, progress)
 }
 

@@ -21,10 +21,12 @@ var (
 )
 
 const (
-	btnCancel  = "Huỷ"
-	btnRetry   = "Thử lại"
-	backupWait = 3 * time.Minute
+	btnCancel = "Huỷ"
+	btnRetry  = "Thử lại"
 )
+
+// backupWait is how long to wait for a backup before asking the user. Tests change it.
+var backupWait = 3 * time.Minute
 
 // News is a message about the saves, for the page's toasts and log.
 type News struct {
