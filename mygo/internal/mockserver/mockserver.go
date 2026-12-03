@@ -70,7 +70,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Unlock()
 	switch {
 	case ok:
-	case path != "token" && c.Token != Token:
+	case path != "token" && path != "google-login" && c.Token != Token:
 		rep = Reply{403, `{"code":"jwt_auth_invalid_token","message":"Expired token"}`}
 	case usual[path] == "":
 		rep = Reply{404, `{"code":"rest_no_route"}`}

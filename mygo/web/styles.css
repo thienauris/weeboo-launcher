@@ -213,3 +213,5 @@ select {
 #other { border-color: #fde047; margin-bottom: 16px; line-height: 1.5; font-size: 13px; }
 .cs-local { white-space: pre-line; overflow-wrap: anywhere; }
 .btn:disabled { opacity: .5; }
+#login-google { width: 100%; display: flex; align-items: center; justify-content: center; gap: 10px; color: var(--text); }
+.login-or { text-align: center; font-size: 11.5px; color: var(--text-dim); margin-top: 12px; }

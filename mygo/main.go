@@ -222,6 +222,7 @@ type environment struct {
 	keepAccount func(string)
 	ask         func(message, detail string, buttons ...string) int // nil: a dialog
 	notify      func(text string)                                   // nil: a notification
+	openURL     func(url string) error
 	onWindow    func(*mygo.Window, *Launcher)
 }
 
@@ -230,7 +231,7 @@ func newLauncher(env environment) *Launcher {
 	l := &Launcher{
 		http: newHTTP(), urls: env.urls, steam: env.steam, secrets: env.secrets,
 		settings: env.settings, hwid: env.hwid, beat: time.Minute,
-		other: env.other, ask: env.ask, notify: env.notify, keepAccount: env.keepAccount, closing: cancel,
+		other: env.other, ask: env.ask, notify: env.notify, keepAccount: env.keepAccount, openURL: env.openURL, closing: cancel,
 		agreed: map[string]bool{}, hidden: env.settings.HiddenApps, lastAccount: env.lastAccount,
 		saves: &wcs.Engine{Steam: env.steam, Store: env.store(ctx), Web: env.web(ctx), Folders: env.folders, Ctx: ctx, Speed: env.speed},
 	}

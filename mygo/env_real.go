@@ -28,6 +28,7 @@ func newEnvironment() environment {
 		store: func(ctx context.Context) wcs.Store { return wcs.R2{Ctx: ctx} }, web: wcs.FetchWeb, folders: wcs.SystemFolders(),
 		other:       func() bool { return electronRunning(electron) },
 		lastAccount: cmp.Or(string(last), text(s.LastSteamAccount)),
+		openURL:     mygo.Shell.OpenExternal,
 		keepAccount: func(a string) {
 			if err := os.WriteFile(accountFile, []byte(a), 0o600); err != nil {
 				log.Print(err)

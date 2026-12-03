@@ -33,6 +33,8 @@ function setUser(u) {
 
 async function handleLogin(e) {
   e.preventDefault();
+  googleTry++;
+  $('#login-google span').textContent = 'Đăng nhập bằng Google';
   $('#login-submit').disabled = true;
   $('#login-error').textContent = '';
   try {
@@ -43,6 +45,25 @@ async function handleLogin(e) {
   } finally {
     $('#login-submit').disabled = false;
   }
+}
+
+// The sign-in happens in the browser. A second click starts over, for when its page was closed.
+let googleTry = 0;
+async function handleGoogle() {
+  const mine = ++googleTry;
+  const label = $('#login-google span');
+  $('#login-error').textContent = '';
+  label.textContent = 'Đang chờ trình duyệt... (bấm để mở lại)';
+  let error = '';
+  try {
+    const u = await launcher('LoginGoogle');
+    if (mine === googleTry) setUser(u);
+  } catch (err) {
+    error = err.message;
+  }
+  if (mine !== googleTry) return;
+  label.textContent = 'Đăng nhập bằng Google';
+  if (error) $('#login-error').textContent = error;
 }
 
 /* ---------- my games ---------- */
@@ -201,6 +222,7 @@ $('#wc-max').onclick = () => mygo.window.toggleMaximize();
 $('#wc-close').onclick = () => mygo.window.close();
 $$('.nav-item').forEach((b) => { b.onclick = () => showScreen(b.dataset.screen); });
 $('#login-form').onsubmit = handleLogin;
+$('#login-google').onclick = handleGoogle;
 $('#btn-reload').onclick = loadGames;
 $('#btn-stop').onclick = stop;
 $('#cs-game').onchange = refreshCloud;

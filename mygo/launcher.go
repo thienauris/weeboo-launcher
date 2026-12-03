@@ -39,7 +39,8 @@ type Launcher struct {
 	ask         func(message, detail string, buttons ...string) int
 	notify      func(text string)
 	keepAccount func(account string)
-	closing     func() // ends downloads and waits
+	openURL     func(url string) error // in the system browser
+	closing     func()                 // ends downloads and waits
 
 	op       sync.Mutex      // held while a game starts or stops
 	agreed   map[string]bool // what the user said yes to for this launch: "close <app>", "skip <app>"; guarded by op
@@ -57,12 +58,13 @@ type Launcher struct {
 	cloudNames  map[string]string
 	news        []News
 	newsID      int
+	googleStop  func() // ends a Google sign-in that waits
 }
 
 // savedLogin is the part of a login that survives a restart.
 type savedLogin struct {
 	Token    string `json:"token"`
-	Username string `json:"username"` // what the user typed
+	Username string `json:"username"` // what the user typed; "" after a Google sign-in
 	Name     string `json:"name"`     // what the server calls them
 }
 
@@ -116,6 +118,7 @@ func (l *Launcher) Boot() User {
 
 // Login asks the server for a token and keeps it.
 func (l *Launcher) Login(username, password string) (User, error) {
+	l.stopGoogle(nil)
 	r := request(l.http, "POST", l.urls.jwt, "", map[string]string{"username": username, "password": password}, callTimeout)
 	token := text(r.field("token"))
 	switch {
@@ -130,7 +133,11 @@ func (l *Launcher) Login(username, password string) (User, error) {
 	if name == "" {
 		name = username
 	}
-	s := savedLogin{Token: token, Username: username, Name: name}
+	return l.keepLogin(savedLogin{Token: token, Username: username, Name: name}), nil
+}
+
+// keepLogin makes s the login, now and after a restart.
+func (l *Launcher) keepLogin(s savedLogin) User {
 	l.mu.Lock()
 	l.login = s
 	l.mu.Unlock()
@@ -139,7 +146,7 @@ func (l *Launcher) Login(username, password string) (User, error) {
 		log.Printf("the login is not remembered: %v", err)
 	}
 	go l.watchSaves()
-	return User{Name: name}, nil
+	return User{Name: s.Name}
 }
 
 // Logout ends the running session, which needs the token, then drops it.

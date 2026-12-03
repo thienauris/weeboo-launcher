@@ -2,7 +2,7 @@
 
 Trả lời một câu hỏi: launcher viết bằng Go + [MyGo](https://github.com/egoist/mygo) v0.10.0 có tải về, mở, đăng nhập và vào game được trên máy thuê không? Bản Electron ở thư mục gốc không đổi.
 
-Có: đăng nhập (cả `autoLogin`), Game của tôi, Chơi, lưu save đám mây theo đúng quy tắc của bản Electron 0.4.2. Chưa có: cửa hàng, nạp tiền, shader cache.
+Có: đăng nhập bằng mật khẩu, bằng Google hoặc `autoLogin`, Game của tôi, Chơi, lưu save đám mây theo đúng quy tắc của bản Electron 0.4.2. Chưa có: cửa hàng, nạp tiền, shader cache.
 
 ## Thử trên máy thuê
 
@@ -24,6 +24,10 @@ Khác bản Electron:
 - Game đã sở hữu cũng chạy qua tài khoản thuê (không dùng "Tài khoản Steam của tôi"). Game đã ẩn ở bản Electron thì ẩn luôn ở đây, nhưng không ẩn/gim được từ đây.
 - "Xoá khỏi đám mây" chỉ xoá save, không xoá shader.
 - Tên file save có dấu hay chữ Trung được giữ nguyên. Bản Electron nén bằng `tar.exe` nên đổi các chữ đó thành `_`.
+
+## Đăng nhập bằng Google
+
+Trình duyệt mặc định mở trang đăng nhập của Google rồi trả kết quả về `127.0.0.1`; launcher gửi `id_token`, `access_token` và `email` tới `auth/google-login` để lấy token của Weeboo. Tên các trường này **chưa được xác nhận**: Weeboo không công bố. Nếu đăng nhập lỗi, dòng `google-login:` trong `trial.log` cho biết mã lỗi và tên các trường máy chủ trả về (không có token hay email).
 
 ## Build và test
 

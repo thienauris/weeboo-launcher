@@ -103,6 +103,7 @@ func newEnvironment() environment {
 		folders:     wcs.Folders{Home: filepath.Join(dir, "home"), Local: filepath.Join(dir, "lad")},
 		other:       func() bool { return m.other },
 		keepAccount: func(string) {},
+		openURL:     func(string) error { return errors.New("a mock build opens no browser") },
 		notify:      func(text string) { log.Print("notification: ", text) },
 		onWindow: func(w *mygo.Window, l *Launcher) {
 			mygo.App.OnQuit(func() { // after main's, which unlocks the account
