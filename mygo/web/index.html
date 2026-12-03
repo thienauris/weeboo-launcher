@@ -21,6 +21,7 @@
       <nav id="nav">
         <button class="nav-item active" data-screen="mygames"><svg viewBox="0 0 24 24"><path d="M6 9l6-6 6 6M6 9v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Game của tôi</span></button>
         <button class="nav-item" data-screen="play"><svg viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg><span>Chơi</span></button>
+        <button class="nav-item" data-screen="cloudsave"><svg viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-.6-7.95A6 6 0 0 1 18 8.5 4.5 4.5 0 0 1 17.5 18H7z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M12 11v6m0 0l-2.5-2.5M12 17l2.5-2.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg><span>Lưu trữ đám mây</span></button>
       </nav>
       <div id="start-time"></div>
       <div id="user-card">
@@ -30,6 +31,8 @@
     </aside>
 
     <main id="content">
+      <div id="other" class="card hidden"><b>Weeboo Launcher (bản chính) đang mở.</b> Bản thử không mở game, không khôi phục save và nhường việc sao lưu cho bản chính. Muốn dùng bản thử, hãy thoát bản chính ở khay hệ thống.</div>
+
       <section class="screen active" data-screen-name="mygames">
         <div class="head"><h2 class="section-title">Game của tôi</h2><button class="btn ghost small" id="btn-reload">Tải lại</button></div>
         <div id="mygames-grid" class="grid"></div>
@@ -45,7 +48,7 @@
             <div class="setting-text">
               <div class="setting-name" id="play-game"></div>
               <div class="setting-desc" id="play-time"></div>
-              <div class="setting-desc">Thu nhỏ launcher khi chơi. Đóng launcher sẽ kết thúc phiên và trả tài khoản thuê.</div>
+              <div class="setting-desc">Save tự sao lưu khi bạn thoát game. Chơi xong thì bấm Dừng chơi để trả tài khoản thuê.</div>
             </div>
             <button class="btn ghost danger" id="btn-stop">Dừng chơi</button>
           </div>
@@ -60,6 +63,23 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <section class="screen" data-screen-name="cloudsave">
+        <h2 class="section-title">Lưu trữ đám mây</h2>
+        <div class="card cloud-card">
+          <div class="cloud-controls">
+            <select id="cs-game" aria-label="Game"></select>
+            <button class="btn primary" id="btn-cloud-upload">Sao lưu lên đám mây</button>
+            <button class="btn ghost" id="btn-cloud-refresh">Làm mới</button>
+            <button class="btn ghost danger" id="btn-cloud-delete">Xoá khỏi đám mây</button>
+          </div>
+          <div id="cs-local" class="cs-local"></div>
+          <div id="cs-status" class="cs-status" role="status"></div>
+          <pre id="cs-log" class="cs-log"></pre>
+        </div>
+        <h3 class="section-title">Các bản trên đám mây</h3>
+        <div id="cs-files" class="cs-files"></div>
       </section>
     </main>
   </div>
@@ -76,19 +96,6 @@
         <div id="login-error" class="form-error"></div>
         <button type="submit" class="btn primary" id="login-submit">Đăng nhập</button>
       </form>
-    </div>
-  </div>
-
-  <div id="warn" class="overlay hidden">
-    <div class="modal" role="alertdialog" aria-labelledby="warn-title">
-      <h3 id="warn-title">Bản thử không lưu save</h3>
-      <p>Bản thử này <b>không tải save từ đám mây về</b> và <b>không sao lưu save</b> khi bạn chơi xong.</p>
-      <p>Game sẽ dùng save đang có trên máy này. Máy thuê bị xoá hoặc đổi máy thì <b>mất phần vừa chơi</b>.</p>
-      <p>Steam đang mở sẽ bị đóng để đăng nhập tài khoản thuê.</p>
-      <div class="modal-foot">
-        <button class="btn ghost" id="warn-cancel">Không chơi</button>
-        <button class="btn primary" id="warn-ok">Tôi hiểu, vẫn chơi</button>
-      </div>
     </div>
   </div>
 

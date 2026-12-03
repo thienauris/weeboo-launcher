@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"weeboo-launcher/mygo/wcs"
 )
 
 // secrets is what the launcher needs of mygo.Secrets (Windows Credential Manager).
@@ -26,10 +29,20 @@ type Launcher struct {
 	secrets  secrets
 	settings electronSettings
 	hwid     string
-	wait     time.Duration // between closing Steam and starting it again
 	beat     time.Duration // between heartbeats
 
-	op       sync.Mutex // held while a game starts or stops
+	saves *wcs.Engine
+	watch *wcs.Watcher
+	other func() bool // the Electron launcher runs too
+	// ask returns the index of the button; closing the dialog is the last one,
+	// which always changes nothing.
+	ask         func(message, detail string, buttons ...string) int
+	notify      func(text string)
+	keepAccount func(account string)
+	closing     func() // ends downloads and waits
+
+	op       sync.Mutex      // held while a game starts or stops
+	agreed   map[string]bool // what the user said yes to for this launch: "close <app>", "skip <app>"; guarded by op
 	quitting atomic.Bool
 
 	mu      sync.Mutex // guards what follows
@@ -37,6 +50,13 @@ type Launcher struct {
 	games   []map[string]any
 	stage   string
 	session *session
+
+	hidden      []string // apps the user hid in the Electron launcher
+	lastUser    string   // the Steam user last played with here
+	lastAccount string   // the Steam account last seen
+	cloudNames  map[string]string
+	news        []News
+	newsID      int
 }
 
 // savedLogin is the part of a login that survives a restart.
@@ -76,6 +96,7 @@ func (l *Launcher) Boot() User {
 	token := l.login.Token
 	l.mu.Unlock()
 	if token != "" {
+		go l.watchSaves()
 		// Tokens live 7 days; without an answer the saved one is kept.
 		r := l.call(token, "GET", "/profile-stats", nil, callTimeout)
 		if r.status != 401 && r.status != 403 {
@@ -117,6 +138,7 @@ func (l *Launcher) Login(username, password string) (User, error) {
 	if err := l.secrets.Set(secretKey, b); err != nil {
 		log.Printf("the login is not remembered: %v", err)
 	}
+	go l.watchSaves()
 	return User{Name: name}, nil
 }
 
@@ -140,6 +162,7 @@ func (l *Launcher) forget() {
 	l.login = savedLogin{}
 	l.games = nil
 	l.mu.Unlock()
+	l.watch.Watch(false)
 	if err := l.secrets.Delete(secretKey); err != nil {
 		log.Printf("forget the login: %v", err)
 	}
@@ -193,12 +216,14 @@ func (l *Launcher) Games() ([]Game, error) {
 	if r.status != 200 {
 		return nil, fmt.Errorf("Không tải được danh sách game (%d).", r.status)
 	}
+	l.refreshHidden()
+	hidden := l.hiddenApps() // not backed up, so not played from here
 	list, _ := r.data().([]any)
 	var raw []map[string]any
 	out := []Game{}
 	for _, v := range list {
 		g, ok := v.(map[string]any)
-		if !ok {
+		if id := text(g["app_id"]); !ok || id != "" && slices.Contains(hidden, id) {
 			continue
 		}
 		raw = append(raw, g)
@@ -226,12 +251,14 @@ type Status struct {
 	Minutes int    `json:"minutes"`
 	User    string `json:"user"`
 	Pass    string `json:"pass"`
+	Other   bool   `json:"other"` // the Electron launcher runs too
 }
 
 func (l *Launcher) Status() Status {
+	other := l.other()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	st := Status{Stage: l.stage}
+	st := Status{Stage: l.stage, Other: other}
 	if s := l.session; s != nil && !s.started.IsZero() {
 		st.Playing, st.Game, st.User, st.Pass = true, s.game, s.user, s.pass
 		st.Minutes = int(time.Since(s.started).Minutes())
@@ -245,14 +272,13 @@ func (l *Launcher) setStage(s string) {
 	l.mu.Unlock()
 }
 
-var errQuitting = errors.New("Launcher đang đóng.")
+var (
+	errQuitting = errors.New("Launcher đang đóng.")
+	errNoSteam  = errors.New("Không tìm thấy Steam trên máy! Hãy cài Steam hoặc kiểm tra lại.")
+)
 
-// Play is playGame() of renderer/app.js and steam:launchLogin of main.js,
-// without cloud saves: agreed says that the user accepted that.
-func (l *Launcher) Play(postID string, agreed bool) (msg string, err error) {
-	if !agreed {
-		return "", errors.New("Cần đồng ý chơi không có lưu save trước.")
-	}
+// Play is playGame() of renderer/app.js.
+func (l *Launcher) Play(postID string) (msg string, err error) {
 	l.op.Lock()
 	defer l.op.Unlock()
 	defer l.setStage("")
@@ -268,9 +294,15 @@ func (l *Launcher) Play(postID string, agreed bool) (msg string, err error) {
 	if g == nil || postID == "" {
 		return "", errors.New("Không tìm thấy game trong danh sách.")
 	}
-	exe := l.steam.FindExe()
-	if exe == "" { // before the server counts a play
-		return "", errors.New("Không tìm thấy Steam trên máy! Hãy cài Steam hoặc kiểm tra lại.")
+	if l.steam.FindExe() == "" { // before the server counts a play
+		return "", errNoSteam
+	}
+	if l.other() {
+		return "", errOther
+	}
+	clear(l.agreed)
+	if !l.settle(false) { // before the rental is switched
+		return "", errCancelled
 	}
 	l.end(callTimeout) // starting another game ends the previous session first
 	if l.quitting.Load() {
@@ -330,22 +362,15 @@ func (l *Launcher) Play(postID string, agreed bool) (msg string, err error) {
 	}
 
 	l.setStage("Đang mở Steam và đăng nhập...")
-	l.steam.Kill()
-	time.Sleep(l.wait)
-	if l.quitting.Load() {
-		return "", errQuitting
+	l.mu.Lock()
+	l.lastUser = user // the cloud save screen shows this account's saves
+	l.mu.Unlock()
+	note, err := l.launchGame(user, pass, text(g["app_id"]), text(g["game_name"]))
+	if err != nil {
+		return "", err
 	}
-	l.steam.SetAutoLogin(user)
-	var args []string
-	if pass != "" {
-		args = append(args, "-login", user, pass)
-	}
-	if id := text(g["app_id"]); id != "" {
-		args = append(args, "-applaunch", id)
-	}
-	if err := l.steam.Launch(exe, args); err != nil {
-		log.Printf("start steam: %v", err)
-		return "", errors.New("Không mở được Steam.")
+	if note != "" {
+		l.tell("", note, false)
 	}
 
 	l.mu.Lock()
@@ -394,16 +419,19 @@ func (l *Launcher) Stop() string {
 	return l.end(callTimeout)
 }
 
-// Quit ends the session as the app closes, and keeps a starting game from
-// starting. It gives the play time less time, for the unlock to get through.
-func (l *Launcher) Quit() {
+// quit ends the session as the app closes, and keeps a starting game from
+// starting. A save that is being written gets 20 seconds to be complete. The play
+// time gets less time than usual, for the unlock to get through.
+func (l *Launcher) quit() {
 	l.quitting.Store(true)
-	l.op.Lock()
-	defer l.op.Unlock()
+	l.closing()
+	for i := 0; i < 200 && !l.op.TryLock(); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
 	l.end(3 * time.Second)
 }
 
-// end is stopPlay() of renderer/app.js. l.op must be held.
+// end is stopPlay() of renderer/app.js.
 func (l *Launcher) end(playtimeTimeout time.Duration) string {
 	l.mu.Lock()
 	s := l.session

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"weeboo-launcher/mygo/internal/mocksaves"
 	"weeboo-launcher/mygo/internal/mockserver"
+	"weeboo-launcher/mygo/wcs"
 )
 
 type fakeSteam struct {
@@ -22,6 +25,13 @@ type fakeSteam struct {
 	onKill   func()
 	launched []string
 }
+
+func (f *fakeSteam) Roots() []string       { return nil }
+func (f *fakeSteam) Running() bool         { return false }
+func (f *fakeSteam) ActiveUser() string    { return "" }
+func (f *fakeSteam) RunningApps() []string { return nil }
+func (f *fakeSteam) AutoLogin() string     { return "" }
+func (f *fakeSteam) ClearActiveUser()      {}
 
 func (f *fakeSteam) FindExe() string {
 	if f.missing {
@@ -60,10 +70,18 @@ func setup(t *testing.T) (*Launcher, *mockserver.Server, *fakeSteam) {
 	s := mockserver.Start()
 	t.Cleanup(s.Close)
 	f := &fakeSteam{}
-	return &Launcher{
-		http: newHTTP(), steam: f, secrets: memSecrets{}, hwid: "HW", beat: time.Hour,
-		urls: endpoints{api: s.URL + "/api", jwt: s.URL + "/token", bot: s.URL + "/get-steam-session", botPlain: s.URL + "/plain/get-steam-session"},
-	}, s, f
+	store := &mocksaves.Dir{Path: t.TempDir()}
+	l := newLauncher(environment{
+		steam: f, secrets: memSecrets{}, hwid: "HW", speed: 1000, other: func() bool { return false },
+		urls:  endpoints{api: s.URL + "/api", jwt: s.URL + "/token", bot: s.URL + "/get-steam-session", botPlain: s.URL + "/plain/get-steam-session"},
+		store: func(context.Context) wcs.Store { return store },
+		web: func(context.Context) func(string, string) ([]byte, error) {
+			return func(string, string) ([]byte, error) { return nil, errors.New("offline") }
+		},
+		keepAccount: func(string) {}, notify: func(string) {},
+	})
+	l.beat = time.Hour
+	return l, s, f
 }
 
 // ready logs in and lists the games.
@@ -104,7 +122,7 @@ const (
 
 func TestPlayAndStop(t *testing.T) {
 	l, s, f := ready(t)
-	if _, err := l.Play("101", true); err != nil {
+	if _, err := l.Play("101"); err != nil {
 		t.Fatal(err)
 	}
 	check(t, f.did, []string{"kill", "autologin mock_steam", "launch"})
@@ -117,20 +135,10 @@ func TestPlayAndStop(t *testing.T) {
 	check(t, l.Status(), Status{})
 }
 
-func TestPlayNeedsAgreement(t *testing.T) {
-	l, s, f := ready(t)
-	if _, err := l.Play("101", false); err == nil {
-		t.Error("played without agreement")
-	}
-	if len(trace(s))+len(f.did) != 0 {
-		t.Error(trace(s), f.did)
-	}
-}
-
 func TestNoSteamAsksNothing(t *testing.T) {
 	l, s, f := ready(t)
 	f.missing = true
-	if _, err := l.Play("101", true); err == nil || len(trace(s)) != 0 {
+	if _, err := l.Play("101"); err == nil || len(trace(s)) != 0 {
 		t.Error(err, trace(s))
 	}
 }
@@ -151,7 +159,7 @@ func TestBotFallbacks(t *testing.T) {
 			if c.bot != 200 {
 				s.Set("get-steam-session", c.bot, `{}`)
 			}
-			if _, err := l.Play("101", true); err != nil {
+			if _, err := l.Play("101"); err != nil {
 				t.Fatal(err)
 			}
 			if n := strings.Count(strings.Join(trace(s), "\n"), botSession); n != c.wantBot {
@@ -168,15 +176,27 @@ func TestFailuresAfterTheLockUnlock(t *testing.T) {
 	t.Run("steam does not start", func(t *testing.T) {
 		l, s, f := ready(t)
 		f.fail = true
-		if _, err := l.Play("101", true); err == nil {
+		if _, err := l.Play("101"); err == nil {
 			t.Error("no error")
 		}
 		check(t, trace(s), []string{playRequest, lockOnline, getAccount, unlock})
 	})
+	t.Run("the user cancels at a question about saves", func(t *testing.T) {
+		l, s, f := ready(t)
+		l.saves.Store.(*mocksaves.Dir).Seed("620", map[string]string{"slot1": "x"}, time.Hour)
+		l.ask = func(_, _ string, buttons ...string) int { return len(buttons) - 1 }
+		if _, err := l.Play("101"); !errors.Is(err, errCancelled) {
+			t.Error(err)
+		}
+		check(t, trace(s), []string{playRequest, lockOnline, getAccount, unlock})
+		if strings.Contains(strings.Join(f.launched, " "), "-applaunch") {
+			t.Error("the game was started")
+		}
+	})
 	t.Run("the lock names no account", func(t *testing.T) {
 		l, s, _ := ready(t)
 		s.Set("account-status:lock_online", 200, `{"success":true}`)
-		if _, err := l.Play("101", true); err == nil {
+		if _, err := l.Play("101"); err == nil {
 			t.Error("no error")
 		}
 		check(t, trace(s), []string{playRequest, lockOnline, unlock})
@@ -185,12 +205,12 @@ func TestFailuresAfterTheLockUnlock(t *testing.T) {
 		l, s, f := ready(t)
 		quit := make(chan struct{})
 		f.onKill = func() {
-			go func() { l.Quit(); close(quit) }()
+			go func() { l.quit(); close(quit) }()
 			for !l.quitting.Load() {
 				time.Sleep(time.Millisecond)
 			}
 		}
-		if _, err := l.Play("101", true); err == nil {
+		if _, err := l.Play("101"); err == nil {
 			t.Error("no error")
 		}
 		<-quit
@@ -202,12 +222,12 @@ func TestFailuresAfterTheLockUnlock(t *testing.T) {
 func TestRefusedBeforeTheLock(t *testing.T) {
 	l, s, _ := ready(t)
 	s.Set("play-request", 200, `{"success":false,"message":"Hết lượt"}`)
-	if _, err := l.Play("101", true); err == nil || err.Error() != "Hết lượt" {
+	if _, err := l.Play("101"); err == nil || err.Error() != "Hết lượt" {
 		t.Error(err)
 	}
 	s.Set("play-request", 200, `{"success":true,"data":{"order_id":9001}}`)
 	s.Set("account-status:lock_online", 200, `{"success":false,"message":"Đang có người chơi"}`)
-	if _, err := l.Play("101", true); err == nil || err.Error() != "Đang có người chơi" {
+	if _, err := l.Play("101"); err == nil || err.Error() != "Đang có người chơi" {
 		t.Error(err)
 	}
 	check(t, trace(s), []string{playRequest, playRequest, lockOnline})
@@ -216,11 +236,11 @@ func TestRefusedBeforeTheLock(t *testing.T) {
 func TestQuitUnlocksAndHeartbeatStops(t *testing.T) {
 	l, s, _ := ready(t)
 	l.beat = 20 * time.Millisecond
-	if _, err := l.Play("101", true); err != nil {
+	if _, err := l.Play("101"); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
-	l.Quit()
+	l.quit()
 	time.Sleep(50 * time.Millisecond) // a heartbeat on its way
 	n := len(trace(s))
 	time.Sleep(100 * time.Millisecond)
@@ -233,7 +253,7 @@ func TestQuitUnlocksAndHeartbeatStops(t *testing.T) {
 func TestAnotherGameEndsTheFirst(t *testing.T) {
 	l, s, _ := ready(t)
 	for _, id := range []string{"101", "102"} {
-		if _, err := l.Play(id, true); err != nil {
+		if _, err := l.Play(id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,7 +263,7 @@ func TestAnotherGameEndsTheFirst(t *testing.T) {
 func TestUnlockIsTriedTwiceThenReported(t *testing.T) {
 	l, s, _ := ready(t)
 	s.Set("account-status:unlock_online", 500, ``)
-	if _, err := l.Play("101", true); err != nil {
+	if _, err := l.Play("101"); err != nil {
 		t.Fatal(err)
 	}
 	if l.Stop() == "" || strings.Count(strings.Join(trace(s), "\n"), unlock) != 2 {
@@ -254,7 +274,7 @@ func TestUnlockIsTriedTwiceThenReported(t *testing.T) {
 func TestExpiredTokenDuringASession(t *testing.T) {
 	l, s, _ := ready(t)
 	l.settings.AutoLogin = autoLogin{"me", "pw"}
-	if _, err := l.Play("101", true); err != nil {
+	if _, err := l.Play("101"); err != nil {
 		t.Fatal(err)
 	}
 	l.login.Token = "old"
@@ -265,6 +285,11 @@ func TestExpiredTokenDuringASession(t *testing.T) {
 	}
 }
 
+// restart is a new launcher that shares only what l saved.
+func restart(l *Launcher) *Launcher {
+	return &Launcher{http: l.http, urls: l.urls, secrets: l.secrets, saves: l.saves, watch: l.watch}
+}
+
 func TestBoot(t *testing.T) {
 	l, s, _ := setup(t)
 	check(t, l.Boot(), User{})
@@ -273,10 +298,10 @@ func TestBoot(t *testing.T) {
 	check(t, l.Boot(), User{Name: "Người chơi thử"})
 
 	// A restart finds the saved login, and replaces it once it expired.
-	again := &Launcher{http: l.http, urls: l.urls, secrets: l.secrets}
+	again := restart(l)
 	check(t, again.Boot(), User{Name: "Người chơi thử"})
 	s.Set("profile-stats", 403, `{"code":"jwt_auth_invalid_token"}`)
-	again = &Launcher{http: l.http, urls: l.urls, secrets: l.secrets}
+	again = restart(l)
 	check(t, again.Boot(), User{})
 	check(t, len(l.secrets.(memSecrets)), 0)
 

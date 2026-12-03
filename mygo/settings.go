@@ -16,6 +16,9 @@ import (
 type electronSettings struct {
 	Hwid      any       `json:"hwid"`
 	AutoLogin autoLogin `json:"autoLogin"`
+
+	HiddenApps       []string `json:"hiddenApps"`
+	LastSteamAccount any      `json:"lastSteamAccount"`
 }
 
 type autoLogin struct {

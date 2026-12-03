@@ -3,20 +3,28 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
+
+	"weeboo-launcher/mygo/wcs"
 )
 
 //go:embed web
 var files embed.FS
+
+//go:embed icon.png
+var trayIcon []byte
 
 const (
 	appName     = "Weeboo Launcher Trial"
@@ -60,11 +68,7 @@ func main() {
 	}
 
 	env := newEnvironment()
-	l := &Launcher{
-		http: newHTTP(), urls: env.urls, steam: env.steam, secrets: env.secrets,
-		settings: env.settings, hwid: env.hwid,
-		wait: 1500 * time.Millisecond, beat: time.Minute,
-	}
+	l := newLauncher(env)
 	app := &App{ready: make(chan struct{}, 1)}
 	mygo.Bind(l)
 	mygo.Bind(app)
@@ -74,17 +78,86 @@ func main() {
 	}
 	mygo.SetFrontend(web)
 
-	var win *mygo.Window
-	mygo.App.OnSecondInstance(func([]string, string) {
+	var (
+		win              *mygo.Window
+		quitting, asking atomic.Bool
+	)
+	show := func() {
 		if win != nil {
 			win.Restore()
+			win.Show() // it may be hidden in the tray
 			win.Focus()
+		}
+	}
+	if l.ask == nil {
+		l.ask = func(message, detail string, buttons ...string) int {
+			o := mygo.MessageOptions{Type: mygo.MessageWarning, Title: appName, Message: message, Detail: detail,
+				Buttons: buttons, DefaultButton: len(buttons) - 1, CancelButton: len(buttons) - 1}
+			if win.IsVisible() {
+				o.Parent = win
+			}
+			r, err := mygo.Dialog.Message(o)
+			if err != nil {
+				return len(buttons) - 1
+			}
+			return r.Button
+		}
+	}
+	if l.notify == nil {
+		l.notify = func(text string) {
+			_ = mygo.NewNotification(mygo.NotificationOptions{Title: appName, Body: text}).Show()
+		}
+	}
+	quit := func() {
+		if !asking.CompareAndSwap(false, true) {
+			return
+		}
+		defer asking.Store(false)
+		if l.mayQuit() {
+			quitting.Store(true)
+			mygo.App.Quit()
+		}
+	}
+	mygo.App.OnSecondInstance(func([]string, string) { show() })
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if e.SessionEnding { // no time to ask
+			quitting.Store(true)
+		}
+		if !quitting.Load() {
+			e.PreventDefault()
+			go quit()
 		}
 	})
 	mygo.App.WhenReady(func() {
 		win = mygo.NewWindow(windowOptions)
+		var told sync.Once
+		win.OnClose(func(e *mygo.CloseEvent) { // the saves still have to be watched
+			if quitting.Load() {
+				return
+			}
+			e.PreventDefault()
+			win.Hide()
+			told.Do(func() {
+				go l.notify("Launcher vẫn chạy ở khay hệ thống để tự sao lưu save khi bạn thoát game.")
+			})
+		})
+		win.Page().OnRenderProcessGone(func(reason string) {
+			log.Print("the page died: ", reason)
+			win.Page().Reload()
+		})
+		tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon, ToolTip: appName, Menu: mygo.NewMenu([]*mygo.MenuItem{
+			{Label: "Mở " + appName, Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
+			mygo.Separator(),
+			{Label: "Thoát", Click: func(*mygo.MenuItem, *mygo.Window) { go quit() }},
+		})})
+		if err != nil {
+			log.Print("tray: ", err)
+		} else {
+			tray.OnClick(show)
+		}
+		go l.watch.Run()
 		if env.onWindow != nil {
-			env.onWindow(win)
+			env.onWindow(win, l)
 		}
 		go func() {
 			select {
@@ -98,7 +171,7 @@ func main() {
 	// The windows are closed by now. It also runs as Windows shuts down.
 	mygo.App.OnQuit(func() {
 		done := make(chan struct{})
-		go func() { l.Quit(); close(done) }()
+		go func() { l.quit(); close(done) }()
 		<-done
 	})
 	if err := mygo.App.Run(); err != nil {
@@ -132,12 +205,35 @@ func askForWebView2() {
 	}
 }
 
-// environment is what differs between the real launcher and a mock build.
+// environment is what differs between the real launcher, a mock build and a test.
 type environment struct {
 	urls     endpoints
 	steam    steam
 	secrets  secrets
 	settings electronSettings
 	hwid     string
-	onWindow func(*mygo.Window)
+
+	store       func(context.Context) wcs.Store
+	web         func(context.Context) func(url, file string) ([]byte, error)
+	folders     wcs.Folders
+	speed       time.Duration // how many times faster the saves wait
+	other       func() bool
+	lastAccount string
+	keepAccount func(string)
+	ask         func(message, detail string, buttons ...string) int // nil: a dialog
+	notify      func(text string)                                   // nil: a notification
+	onWindow    func(*mygo.Window, *Launcher)
+}
+
+func newLauncher(env environment) *Launcher {
+	ctx, cancel := context.WithCancel(context.Background())
+	l := &Launcher{
+		http: newHTTP(), urls: env.urls, steam: env.steam, secrets: env.secrets,
+		settings: env.settings, hwid: env.hwid, beat: time.Minute,
+		other: env.other, ask: env.ask, notify: env.notify, keepAccount: env.keepAccount, closing: cancel,
+		agreed: map[string]bool{}, hidden: env.settings.HiddenApps, lastAccount: env.lastAccount,
+		saves: &wcs.Engine{Steam: env.steam, Store: env.store(ctx), Web: env.web(ctx), Folders: env.folders, Ctx: ctx, Speed: env.speed},
+	}
+	l.watch = &wcs.Watcher{Engine: l.saves, Hidden: l.hiddenApps, Other: env.other, Emit: l.onSave}
+	return l
 }
