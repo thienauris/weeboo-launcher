@@ -9,18 +9,21 @@ const { Settings } = require('./src/main/settings');
 const { httpRequest } = require('./src/main/api');
 const wcs = require('./src/main/wcs');
 const r2 = require('./src/main/r2');
+const I18N = require('./renderer/i18n');
 
 let win = null;
 let tray = null;
 let settings = null;
 
 const gotLock = app.requestSingleInstanceLock();
+let quitting = !gotLock; // false = X hides to the tray and quitting goes through quitApp()
 if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
     if (win) {
       if (win.isMinimized()) win.restore();
+      win.show(); // may be hidden in the tray
       win.focus();
     }
   });
@@ -48,12 +51,22 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: false, // the rental heartbeat runs in this window, also while it is hidden in the tray
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   const sendMax = () => win && win.webContents.send('win:maximized', win.isMaximized());
   win.on('maximize', sendMax);
   win.on('unmaximize', sendMax);
+  // X hides to the tray: the save watcher must still be there when the game exits
+  let told = false;
+  win.on('close', (e) => {
+    if (quitting) return;
+    e.preventDefault();
+    win.hide();
+    if (!told && Notification.isSupported()) new Notification({ title: 'Weeboo Launcher', body: T('save.inTray') }).show();
+    told = true;
+  });
   win.on('closed', () => { win = null; });
 }
 
@@ -93,20 +106,81 @@ function ownSteamAccount() {
 }
 
 /* ---------- cloud save (WCS) helpers ---------- */
-// account lookup hints: Steam username -> userdata id remembered after each login (steamAccounts), plus the last one seen
+// With a username only the account proven to belong to it is used (wcs.resolveAccount); the last one seen is a hint for
+// the cloud screen when nobody was asked for. The old settings.steamAccounts map could be wrong and is no longer read.
 function wcsOpts(username) {
-  const map = settings.data.steamAccounts || {};
-  // hiddenApps: games the user removed with ✕ -> the watcher neither syncs nor backs them up
-  return { username, remembered: (username && map[username]) || settings.data.lastSteamAccount, hidden: () => settings.data.hiddenApps || [] };
+  return { username, remembered: username ? null : settings.data.lastSteamAccount };
 }
-async function rememberAccount(username) {
-  const au = await wcs.activeAccount();
-  if (!au) return null;
-  settings.set('lastSteamAccount', au);
-  if (username) settings.set('steamAccounts', { ...(settings.data.steamAccounts || {}), [username]: au });
-  return au;
+async function rememberAccount() {
+  const au = (await wcs.steamRunning()) && (await wcs.activeAccount());
+  if (au) settings.set('lastSteamAccount', au);
 }
 const sendWcs = (ev) => { console.log('[wcs]', JSON.stringify(ev).slice(0, 300)); if (win) win.webContents.send('wcs:event', ev); };
+
+// hiddenApps: games the user removed with ✕ -> the watcher neither syncs nor backs them up
+function watchSaves(token) {
+  if (token) wcs.startWatch(token, { hidden: () => settings.data.hiddenApps || [] }, sendWcs);
+  else wcs.stopWatch();
+}
+
+/* ---------- questions about saves: native dialogs, so they also work while the window is hidden ---------- */
+function T(key, vars = {}) {
+  const s = (I18N[settings.data.lang] || I18N.vi)[key] || I18N.vi[key] || key;
+  return s.replace(/\{(\w+)\}/g, (m, k) => (vars[k] === undefined ? m : vars[k]));
+}
+// -> index of the button; closing the dialog = the last button, always the one that changes nothing
+async function ask(message, detail, buttons) {
+  const o = { type: 'warning', title: 'Weeboo Launcher', message, detail, buttons, defaultId: buttons.length - 1, cancelId: buttons.length - 1, noLink: true };
+  return (await (win && win.isVisible() ? dialog.showMessageBox(win, o) : dialog.showMessageBox(o))).response;
+}
+
+// Closing Steam kills the running game, and the next game must not start before the previous save is in the cloud.
+// Waits for pending backups (3 minutes at most, then the user decides). false = the user cancelled.
+const BACKUP_WAIT = 180000;
+const agreed = new Set(); // what the user already said yes to for this launch: 'close <appId>' / 'skip <appId>'
+async function settleGames(closing) {
+  for (;;) {
+    const open = (await wcs.openGames()).filter((g) => g.state !== 'shader' && !agreed.has('skip ' + g.appId));
+    const running = open.filter((g) => g.state === 'running' && !agreed.has('close ' + g.appId));
+    if (running.length) {
+      const b = await ask(T('save.gameRunning'), T('save.gameRunningDetail'), [T('save.recheck'), T('save.closeGame'), T('save.cancel')]);
+      if (b === 2) return false;
+      if (b === 1) running.forEach((g) => agreed.add('close ' + g.appId));
+      continue;
+    }
+    const todo = open.filter((g) => closing || g.state !== 'running').map((g) => g.appId);
+    if (!todo.length) return true;
+    sendWcs({ type: 'backup-wait', appId: todo[0] });
+    if (await wcs.finishBackups(todo, BACKUP_WAIT)) return true;
+    const b = await ask(T('save.backupStuck'), T('save.backupStuckDetail'), [T('save.retry'), T('save.skipBackup'), T('save.cancel')]);
+    if (b === 2) return false;
+    if (b === 1) todo.forEach((id) => agreed.add('skip ' + id));
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const killSteam = async () => {
+  await new Promise((r) => execFile('taskkill', ['/IM', 'steam.exe', '/T', '/F'], () => r()));
+  await sleep(1500);
+  for (let i = 0; i < 10 && await wcs.steamRunning(); i++) await sleep(1000);
+};
+async function closeSteam() {
+  const ok = await settleGames(true);
+  if (ok) await killSteam();
+  agreed.clear();
+  return ok;
+}
+
+async function quitApp() {
+  for (;;) {
+    const open = await wcs.openGames();
+    if (!open.length) break;
+    const b = await ask(T('save.quitTitle'), T(open.some((g) => g.state === 'running') ? 'save.quitRunning' : 'save.quitPending'), [T('save.backupAndQuit'), T('save.quitAnyway'), T('save.cancel')]);
+    if (b === 2) return;
+    if (b === 1 || await wcs.finishBackups(open.map((g) => g.appId), BACKUP_WAIT)) break;
+  }
+  quitting = true;
+  app.quit();
+}
 
 /* ---------- Steam control (original app flow) ---------- */
 function regQuery(key, value) {
@@ -160,6 +234,7 @@ function registerIpc() {
     if (key === 'authToken' && typeof value === 'string' && value) v = encryptValue(value);
     if (key === 'steamAccount' && value && typeof value === 'object' && value.password) v = { ...value, password: encryptValue(String(value.password)) };
     const r = settings.set(key, v);
+    if (key === 'authToken') watchSaves(value);
     if (key === 'hiddenApps' || key === 'pinnedApps') { // *Apps is written last by setHiddenGames/setPinnedGames, so all lists are current here
       const body = JSON.stringify(Object.fromEntries(SYNC_KEYS.map((k) => [k, settings.data[k] || []])));
       await r2.req('PUT', HIDDEN_KEY, { body, headers: { 'content-type': 'application/json' } }).catch((e) => console.warn('hidden.json', e.message));
@@ -181,13 +256,19 @@ function registerIpc() {
   ipcMain.handle('wcs:cloudApps', wcsCall(() => wcs.cloudApps()));
   ipcMain.handle('wcs:status', wcsCall(({ appId, username }) => wcs.status(appId, wcsOpts(username))));
   ipcMain.handle('wcs:versions', wcsCall(({ token, appId }) => wcs.listVersions(token, appId)));
-  ipcMain.handle('wcs:backup', wcsCall(({ token, appId, username }) => wcs.backup(token, appId, wcsOpts(username))));
+  ipcMain.handle('wcs:backup', wcsCall(async ({ token, appId, username }) => {
+    const r = await wcs.backup(token, appId, wcsOpts(username));
+    // not based on the newest cloud save: it was stored next to it, only the user may promote it
+    if (!r.side || await ask(T('save.makeMain'), T('save.makeMainDetail'), [T('save.yesMain'), T('save.keepApart')]) !== 0) return r;
+    return wcs.backup(token, appId, { account: r.account, kind: 'main' });
+  }));
   ipcMain.handle('wcs:restore', wcsCall(async ({ token, appId, versionId, username, keepIndex }) => {
+    const { account } = await wcs.resolveAccount(appId, wcsOpts(username)); // before Steam is closed: it may be the only one who knows
+    if (!account) throw new Error(T('save.unknownAccount', { user: username || '?' }));
     // the launcher owns Steam's lifecycle (it already kills Steam to log in), so close it here too
-    await rememberAccount(username);
-    await new Promise((r) => execFile('taskkill', ['/IM', 'steam.exe', '/T', '/F'], () => r()));
-    await new Promise((r) => setTimeout(r, 2000));
-    return wcs.restore(token, appId, versionId, { ...wcsOpts(username), keepIndex: !!keepIndex });
+    agreed.clear();
+    if (!(await closeSteam())) throw new Error(T('save.cancelled'));
+    return wcs.restore(token, appId, versionId, { account, keepIndex: !!keepIndex });
   }));
   ipcMain.handle('wcs:shaderInfo', wcsCall(async ({ appId }) => ({ gpu: await wcs.gpuKey(), versions: await wcs.shaderVersions(appId) })));
   ipcMain.handle('wcs:deleteVersion', wcsCall(({ appId, versionId }) => wcs.deleteVersion(appId, versionId)));
@@ -196,75 +277,78 @@ function registerIpc() {
   ipcMain.handle('wcs:shaderBackup', wcsCall(({ appId }) => wcs.shaderBackup(appId, { force: true, onProgress: shaderProgress(appId) }))); // manual = opt-in / overwrite
   ipcMain.handle('wcs:shaderRestore', wcsCall(({ appId }) => wcs.shaderRestore(appId, { onProgress: shaderProgress(appId) })));
 
-  ipcMain.handle('steam:launchLogin', async (_e, { username, password, app_id, token }) => {
-    console.log('[steam] IPC:', username, 'pass:', !!password, 'app_id:', app_id);
+  // Save sync before play, Steam closed. null = the user cancelled, nothing is launched.
+  async function syncBeforePlay({ username, password, app_id, token, name, login, launch }) {
+    let account = null, choice;
+    for (;;) {
+      try {
+        account = await wcs.accountByUsername(username);
+        // Username never seen on this machine: log Steam in once just to learn its account, close it, then sync.
+        // ActiveUser is zeroed first, so a value that appears comes from this login and not from a killed session.
+        if (!account && !(await wcs.listVersions(token, app_id)).length) return { action: 'skip', reason: 'no-cloud' };
+        if (!account && password) {
+          await regAdd('ActiveUser', 'REG_DWORD', '0', '\\ActiveProcess');
+          launch(login);
+          for (let i = 0; i < 45 && !account; i++) {
+            await sleep(2000);
+            account = await wcs.accountByUsername(username);
+            const live = !account && await wcs.activeAccount();
+            if (live && String(await regQuery(STEAM_KEY, 'AutoLoginUser')).toLowerCase() === String(username).toLowerCase()) account = live;
+          }
+          await killSteam();
+        }
+        if (!account) throw new Error(T('save.unknownAccount', { user: username }));
+        const r = await wcs.sync(token, app_id, { account, choice });
+        if (r.action !== 'ask') return r;
+        const label = (o) => T(o.id === 'local' ? 'save.optLocal' : o.side ? 'save.optSide' : 'save.optCloud');
+        const line = (o) => `• ${label(o)}: ${new Date(o.time).toLocaleString('vi-VN')} · ${(o.bytes / 1024).toFixed(1)} KB`;
+        const b = await ask(T('save.which', { name: name || app_id }), r.options.map(line).join('\n') + '\n\n' + T('save.whichDetail'), [...r.options.map(label), T('save.cancel')]);
+        if (b === r.options.length) return null;
+        choice = r.options[b].id;
+      } catch (err) {
+        const error = String(err && err.message || err);
+        const b = await ask(T('save.syncFailed', { name: name || app_id }), error + '\n\n' + T('save.syncFailedDetail'), [T('save.retry'), T('save.playAnyway'), T('save.cancel')]);
+        if (b === 2) return null;
+        if (b === 1) { wcs.hold(app_id, account); return { action: 'error', error }; }
+      }
+    }
+  }
+  const STEAM_KEY = 'HKCU\\Software\\Valve\\Steam';
+  const regAdd = (name, type, val, sub = '') => new Promise((r) => execFile('reg', ['add', STEAM_KEY + sub, '/v', name, '/t', type, '/d', val, '/f'], () => r()));
+  async function launchGame({ username, password, app_id, token, name }) {
     const steamExe = await findSteamExe();
-    console.log('[steam] exe:', steamExe);
+    console.log('[steam] launch:', username, 'pass:', !!password, 'app_id:', app_id, 'exe:', steamExe);
     if (!steamExe) return { ok: false, error: 'no_steam' };
-    const kill = () => new Promise((r) => execFile('taskkill', ['/IM', 'steam.exe', '/T', '/F'], () => r()));
-    const regAdd = (name, type, val) => new Promise((r) => execFile('reg', ['add', 'HKCU\\Software\\Valve\\Steam', '/v', name, '/t', type, '/d', val, '/f'], () => r()));
     const launch = (args) => { const p = spawn(steamExe, args, { detached: true, stdio: 'ignore' }); p.unref(); };
-    await rememberAccount(username);
-    await kill();
-    await new Promise((r) => setTimeout(r, 1500));
+    if (!(await closeSteam())) return { ok: false, error: 'cancelled' };
     await regAdd('AutoLoginUser', 'REG_SZ', String(username || ''));
     await regAdd('RememberPassword', 'REG_DWORD', '1');
     const login = password ? ['-login', String(username), String(password)] : [];
 
-    // WCS rule #1: restore BEFORE the game first runs, with Steam closed. If the userdata account for this
-    // username is unknown (fresh machine), log Steam in once just to learn it, close it, then sync.
+    // WCS rule #1: restore BEFORE the game first runs, with Steam closed.
     let sync = null;
     if (app_id && token) {
-      try {
-        let acc = (await wcs.resolveAccount(app_id, wcsOpts(username))).account;
-        if (!acc && password) {
-          launch(login);
-          for (let i = 0; i < 45 && !acc; i++) { await new Promise((r) => setTimeout(r, 2000)); acc = await rememberAccount(username); }
-          await kill();
-          await new Promise((r) => setTimeout(r, 2000));
-        }
-        sync = acc ? await wcs.sync(token, app_id, wcsOpts(username)) : { action: 'skip', reason: 'no-account' };
-      } catch (err) { sync = { action: 'error', error: String(err && err.message || err) }; }
+      sync = await syncBeforePlay({ username, password, app_id, token, name, login, launch });
       console.log('[wcs] sync before play:', JSON.stringify(sync).slice(0, 300));
+      if (!sync) return { ok: false, error: 'cancelled' };
     }
 
     // Same single command as the original SteamWorkerWindows.launchGame: -login user pass -applaunch id
     const args = [...login];
     if (app_id) args.push('-applaunch', String(app_id));
     try { launch(args); } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
-    if (app_id && token) wcs.startWatch(token, app_id, wcsOpts(username), sendWcs); // auto-backup when the game exits
-    setTimeout(() => rememberAccount(username), 60000); // Steam is logged in by then: map username -> userdata id
+    setTimeout(rememberAccount, 60000); // Steam is logged in by then
     return { ok: true, exe: steamExe, autoLogin: !!password, sync };
-  });
+  }
+  // first thing on Play, before the rental session is switched -> false = stay with the current game
+  ipcMain.handle('steam:prepare', () => { agreed.clear(); return settleGames(false); });
+  ipcMain.handle('steam:launchLogin', (_e, o) => launchGame(o));
 
   // Owned game + the user's own Steam account: no play-request/lock_online, so no rental quota.
   // Steam only allows one session per account, so signing in here kicks whoever else is logged in.
-  ipcMain.handle('steam:launchOwn', async (_e, { app_id, token } = {}) => {
+  ipcMain.handle('steam:launchOwn', async (_e, o = {}) => {
     const acc = ownSteamAccount();
-    if (!acc) return { ok: false, error: 'no_account' };
-    const steamExe = await findSteamExe();
-    if (!steamExe) return { ok: false, error: 'no_steam' };
-    const kill = () => new Promise((r) => execFile('taskkill', ['/IM', 'steam.exe', '/T', '/F'], () => r()));
-    const regAdd = (name, type, val) => new Promise((r) => execFile('reg', ['add', 'HKCU\\Software\\Valve\\Steam', '/v', name, '/t', type, '/d', val, '/f'], () => r()));
-    const launch = (args) => { const p = spawn(steamExe, args, { detached: true, stdio: 'ignore' }); p.unref(); };
-    await kill();
-    await new Promise((r) => setTimeout(r, 1500));
-    await regAdd('AutoLoginUser', 'REG_SZ', acc.username);
-    await regAdd('RememberPassword', 'REG_DWORD', '1');
-
-    let sync = null;
-    if (app_id && token) {
-      try { sync = await wcs.sync(token, app_id, wcsOpts(acc.username)); }
-      catch (err) { sync = { action: 'error', error: String(err && err.message || err) }; }
-      console.log('[wcs] sync before play (own account):', JSON.stringify(sync).slice(0, 300));
-    }
-
-    const args = acc.password ? ['-login', acc.username, acc.password] : [];
-    if (app_id) args.push('-applaunch', String(app_id));
-    try { launch(args); } catch (err) { return { ok: false, error: String(err && err.message || err) }; }
-    if (app_id && token) wcs.startWatch(token, app_id, wcsOpts(acc.username), sendWcs);
-    setTimeout(() => rememberAccount(acc.username), 60000);
-    return { ok: true, exe: steamExe, autoLogin: !!acc.password, sync };
+    return acc ? launchGame({ ...o, ...acc }) : { ok: false, error: 'no_account' };
   });
 
   ipcMain.handle('app:info', () => ({
@@ -323,8 +407,15 @@ app.whenReady().then(() => {
   registerIpc();
   createWindow();
   createTray();
+  watchSaves(decryptValue(settings.data.authToken));
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
 });
 
+let asking = false;
+app.on('before-quit', (e) => {
+  if (quitting) return;
+  e.preventDefault();
+  if (!asking) { asking = true; quitApp().finally(() => { asking = false; }); }
+});
 app.on('window-all-closed', () => { app.quit(); });
-app.on('will-quit', () => { globalShortcut.unregisterAll(); wcs.stopWatch(); });
+app.on('will-quit', () => { globalShortcut.unregisterAll(); });

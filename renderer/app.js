@@ -257,7 +257,17 @@ function fmtDuration(mins) {
   return `${h}h ${m}m`;
 }
 
+// one launch at a time: it can wait for the previous game's backup or for an answer about saves
 async function playGame(g) {
+  if (state.launching) return;
+  state.launching = true;
+  try { if (await window.weeboo.steamPrepare()) await startGame(g); } finally { state.launching = false; }
+}
+function syncToast(sy) {
+  if (sy && sy.action === 'restored') toast(fmt('cloudsave.syncRestored', { n: sy.files }), 'ok');
+  else if (sy && sy.action === 'error') toast(t('save.playedUnsynced'), 'error', 12000);
+}
+async function startGame(g) {
   console.log('[play] clicked game:', g && g.game_name, 'post_id:', g && g.post_id);
   // no session bar/stop button anymore: starting another game ends the previous session first
   if (state.activeSession) await stopPlay();
@@ -267,13 +277,14 @@ async function playGame(g) {
   const own = ownSteamAccount();
   if (g && g.app_id && isOwnedGame(g) && own) {
     toast(t('play.ownSteam'));
-    const r = await window.weeboo.steamLaunchOwn({ app_id: g.app_id, token: state.token });
+    state.lastSteamUser = own.username; // cloud save screen: the account being played, not the last rented one
+    const r = await window.weeboo.steamLaunchOwn({ app_id: g.app_id, token: state.token, name: g.game_name });
     if (!r || !r.ok) {
-      toast(r && r.error === 'no_steam' ? t('play.noSteam') : t('play.ownSteamFail'), 'error');
+      if (r && r.error === 'cancelled') toast(t('save.cancelled'));
+      else toast(r && r.error === 'no_steam' ? t('play.noSteam') : t('play.ownSteamFail'), 'error');
       return;
     }
-    if (r.sync && r.sync.action === 'restored') toast(fmt('cloudsave.syncRestored', { n: r.sync.files }), 'ok');
-    else if (r.sync && r.sync.action === 'error') toast(t('cloudsave.syncError') + ': ' + r.sync.error, 'error');
+    syncToast(r.sync);
     toast(t('play.ownSteamOk'), 'ok');
     return;
   }
@@ -351,15 +362,16 @@ async function playGame(g) {
   console.log('[play] steamLaunchLogin user:', finalUser, 'pass:', !!steamPassword, 'app_id:', g.app_id);
   state.lastSteamUser = finalUser; // cloud save screen uses it to find the userdata account
   renderSteamCred({ username: finalUser, password: steamPassword });
-  const launch =await window.weeboo.steamLaunchLogin({ username: finalUser, password: steamPassword, app_id: g.app_id || null, token: state.token });
+  const launch =await window.weeboo.steamLaunchLogin({ username: finalUser, password: steamPassword, app_id: g.app_id || null, token: state.token, name: g.game_name });
   console.log('[play] launch:', JSON.stringify(launch));
   if (!launch || !launch.ok) {
-    toast(t('play.noSteam'), 'error');
+    if (launch && launch.error === 'cancelled') toast(t('save.cancelled'));
+    else toast(t('play.noSteam'), 'error');
+    renderSteamCred(null);
+    await apiRequest({ method: 'POST', url: `${API_BASE}/account-status`, token: state.token, body: { order_id: String(orderId), action: 'unlock_online' } }); // locked above, nothing was started
     return;
   }
-  const sy = launch.sync;
-  if (sy && sy.action === 'restored') toast(fmt('cloudsave.syncRestored', { n: sy.files }), 'ok');
-  else if (sy && sy.action === 'error') toast(t('cloudsave.syncError') + ': ' + sy.error, 'error');
+  syncToast(launch.sync);
 
   // heartbeat (session runs silently; Esc or playing another game ends it)
   state.activeSession = {
@@ -505,8 +517,11 @@ function renderCloudVersions(versions, appId) {
     box.innerHTML = `<div class="empty-state" style="padding:30px">${escapeHtml(t('cloudsave.noFiles'))}</div>`;
     return;
   }
-  box.innerHTML = versions.map((v, i) => `<div class="cs-file" data-v="${escapeAttr(v.versionId)}">
-      <span class="cs-file-name">${i === 0 ? '★ ' : ''}${escapeHtml(fmtTime(Date.parse(v.createdAtUtc)))}</span>
+  // "side-"/"old-" versions are never restored automatically, so the star goes to the newest other one
+  const kind = (v) => (v.versionId.startsWith('side-') ? t('save.tagSide') : v.versionId.startsWith('old-') ? t('save.tagOld') : '');
+  const main = versions.find((v) => !kind(v));
+  box.innerHTML = versions.map((v) => `<div class="cs-file" data-v="${escapeAttr(v.versionId)}">
+      <span class="cs-file-name">${v === main ? '★ ' : ''}${escapeHtml(fmtTime(Date.parse(v.createdAtUtc)))}${kind(v) ? ' · ' + escapeHtml(kind(v)) : ''}</span>
       <span class="cs-file-meta">${(Number(v.sizeBytes) / 1024).toFixed(0)} KB · ${escapeHtml(v.versionId)}</span>
       <button class="btn ghost small cs-restore">${escapeHtml(t('cloudsave.restore'))}</button>
       ${v.versionId.startsWith('manual-') ? '' : `<button class="btn ghost small danger cs-delete">${escapeHtml(t('cloudsave.delete'))}</button>`}
@@ -555,7 +570,9 @@ async function refreshCloudFiles() {
       : `${escapeHtml(t('cloudsave.account'))}: <b>${escapeHtml(s.account)}</b> · ${escapeHtml(t('cloudsave.noLocal'))}`;
   if (!vs.ok) { csStatus(vs.error, true); renderCloudVersions([], appId); return; }
   csStatus('');
-  renderCloudVersions(vs.result.slice(0, 5), appId); // only the 5 newest; sync/restore still see all
+  // only the 5 newest (side/old copies in between do not count); sync/restore still see all
+  const fifth = vs.result.filter((v) => !/^(side|old)-/.test(v.versionId))[4];
+  renderCloudVersions(fifth ? vs.result.slice(0, vs.result.indexOf(fifth) + 1) : vs.result, appId);
 }
 
 async function backupCloudSave() {
@@ -622,8 +639,10 @@ function onWcsEvent(ev) {
   const name = ((state.myGames || []).find((g) => String(g.app_id) === String(ev.appId)) || {}).game_name || (($('#cs-game option[value="' + ev.appId + '"]') || {}).textContent) || ev.appId;
   let msg = null, type = '';
   if (ev.type === 'game-exit') msg = fmt('cloudsave.gameExit', { name });
-  if (ev.type === 'sync') { if (!ev.ok) { msg = t('cloudsave.syncError') + ': ' + ev.error; type = 'error'; } else if (ev.action === 'restored') { msg = fmt('cloudsave.syncRestored', { n: ev.files }) + (ev.registry ? ' ' + t('cloudsave.registryNotRestored') : ''); type = 'ok'; } }
-  if (ev.type === 'backup') { msg = ev.ok ? fmt('cloudsave.autoBackupOk', { name }) : fmt('cloudsave.autoBackupFail', { name, err: ev.error }); type = ev.ok ? 'ok' : 'error'; }
+  if (ev.type === 'sync') { if (!ev.ok) { msg = t('cloudsave.syncError') + ': ' + ev.error; type = 'error'; } else if (ev.action === 'restored') { msg = fmt('cloudsave.syncRestored', { n: ev.files }) + (ev.registry ? ' ' + t('cloudsave.registryNotRestored') : ''); type = 'ok'; } else if (ev.action === 'newer') { msg = fmt('save.newer', { name }); type = 'error'; } }
+  if (ev.type === 'backup-wait') msg = fmt('save.backupWait', { name });
+  if (ev.type === 'backup-giveup') { msg = fmt('save.gaveUp', { name }); type = 'error'; }
+  if (ev.type === 'backup') { msg = ev.ok ? fmt(ev.side ? 'save.backupSide' : 'cloudsave.autoBackupOk', { name }) : fmt('cloudsave.autoBackupFail', { name, err: ev.error }); type = ev.ok ? 'ok' : 'error'; }
   if (ev.type === 'shader-start') msg = fmt('cloudsave.shaderAutoStart', { name });
   if (ev.type === 'shader') {
     if (!ev.ok) { msg = fmt('cloudsave.shaderAutoFail', { name, err: ev.error }); type = 'error'; }
@@ -632,6 +651,8 @@ function onWcsEvent(ev) {
   }
   if (!msg) return;
   toast(msg, type, 12000);
+  // the window is usually in the tray or behind the game: what the user has to act on also goes out as a notification
+  if (ev.action === 'newer' || ev.side || ev.type === 'backup-giveup') window.weeboo.notify('Weeboo Launcher', msg);
   state.wcsLog = [`${new Date().toLocaleTimeString('vi-VN')}  ${msg}`, ...(state.wcsLog || [])].slice(0, 20);
   renderWcsLog();
   if (ev.type === 'backup' && state.screen === 'cloudsave') loadCloudScreen();

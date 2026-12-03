@@ -57,7 +57,7 @@ app.whenReady().then(async () => {
     fs.writeFileSync(path.join(saves, 'Campaign.sav'), Buffer.alloc(80000, 9)); // external local newer than cloud
     const newer = await wcs.sync(token, APP, opts);
     console.log('sync (local newer) ->', newer.action, newer.reason);
-    assert.strictEqual(newer.reason, 'local-newer', 'must not overwrite a newer local save');
+    assert.strictEqual(newer.reason, 'keep', 'must not overwrite a newer local save');
 
     await assert.rejects(wcs.restore(token, APP, 'no-such-version', opts), /không thấy version/);
     console.log('WCS_TEST_OK');

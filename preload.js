@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('weeboo', {
     set: (key, value) => ipcRenderer.invoke('settings:set', key, value),
   },
   request: (opts) => ipcRenderer.invoke('api:request', opts),
+  steamPrepare: () => ipcRenderer.invoke('steam:prepare'),
   steamLaunchLogin: (opts) => ipcRenderer.invoke('steam:launchLogin', opts),
   steamLaunchOwn: (opts) => ipcRenderer.invoke('steam:launchOwn', opts),
   wcs: {
