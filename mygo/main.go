@@ -27,7 +27,8 @@ var files embed.FS
 var trayIcon []byte
 
 const (
-	appName     = "Weeboo Launcher Trial"
+	appName     = "Weeboo Launcher Trial" // names the data folder: changing it loses the user's data
+	title       = "Weeboo Launcher"       // what the user sees
 	webviewPage = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 	// slowStart is when a page that has not shown up is reported.
 	slowStart = 45 * time.Second
@@ -36,7 +37,7 @@ const (
 var processStart = time.Now()
 
 var windowOptions = mygo.WindowOptions{
-	Title: appName, URL: "/",
+	Title: title, URL: "/",
 	Width: 1080, Height: 720, MinWidth: 820, MinHeight: 560,
 	Frameless: true, BackgroundColor: "#0b0e14",
 }
@@ -91,7 +92,7 @@ func main() {
 	}
 	if l.ask == nil {
 		l.ask = func(message, detail string, buttons ...string) int {
-			o := mygo.MessageOptions{Type: mygo.MessageWarning, Title: appName, Message: message, Detail: detail,
+			o := mygo.MessageOptions{Type: mygo.MessageWarning, Title: title, Message: message, Detail: detail,
 				Buttons: buttons, DefaultButton: len(buttons) - 1, CancelButton: len(buttons) - 1}
 			if win.IsVisible() {
 				o.Parent = win
@@ -105,7 +106,7 @@ func main() {
 	}
 	if l.notify == nil {
 		l.notify = func(text string) {
-			_ = mygo.NewNotification(mygo.NotificationOptions{Title: appName, Body: text}).Show()
+			_ = mygo.NewNotification(mygo.NotificationOptions{Title: title, Body: text}).Show()
 		}
 	}
 	quit := func() {
@@ -145,8 +146,8 @@ func main() {
 			log.Print("the page died: ", reason)
 			win.Page().Reload()
 		})
-		tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon, ToolTip: appName, Menu: mygo.NewMenu([]*mygo.MenuItem{
-			{Label: "Mở " + appName, Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
+		tray, err := mygo.NewTray(mygo.TrayOptions{Icon: trayIcon, ToolTip: title, Menu: mygo.NewMenu([]*mygo.MenuItem{
+			{Label: "Mở " + title, Click: func(*mygo.MenuItem, *mygo.Window) { show() }},
 			mygo.Separator(),
 			{Label: "Thoát", Click: func(*mygo.MenuItem, *mygo.Window) { go quit() }},
 		})})
@@ -164,7 +165,7 @@ func main() {
 			case <-app.ready:
 			case <-time.After(slowStart):
 				log.Print("the page has not shown up")
-				mygo.Dialog.Error(appName, "Giao diện chưa hiện sau 45 giây. Nếu cửa sổ vẫn trống, hãy cài lại Microsoft Edge WebView2 Runtime rồi mở lại:\n"+webviewPage)
+				mygo.Dialog.Error(title, "Giao diện chưa hiện sau 45 giây. Nếu cửa sổ vẫn trống, hãy cài lại Microsoft Edge WebView2 Runtime rồi mở lại:\n"+webviewPage)
 			}
 		}()
 	})
@@ -196,9 +197,9 @@ func logToFile() {
 // askForWebView2 runs without MyGo, which cannot show a page without WebView2.
 func askForWebView2() {
 	text, _ := windows.UTF16PtrFromString("Máy này thiếu Microsoft Edge WebView2 Runtime nên launcher chưa mở được.\n\nBấm OK để tải bộ cài từ Microsoft, cài xong thì mở lại launcher.")
-	title, _ := windows.UTF16PtrFromString(appName)
+	caption, _ := windows.UTF16PtrFromString(title)
 	const ok = 1
-	if r, _ := windows.MessageBox(0, text, title, windows.MB_OKCANCEL|windows.MB_ICONWARNING|windows.MB_SETFOREGROUND); r == ok {
+	if r, _ := windows.MessageBox(0, text, caption, windows.MB_OKCANCEL|windows.MB_ICONWARNING|windows.MB_SETFOREGROUND); r == ok {
 		verb, _ := windows.UTF16PtrFromString("open")
 		url, _ := windows.UTF16PtrFromString(webviewPage)
 		_ = windows.ShellExecute(0, verb, url, nil, nil, windows.SW_SHOWNORMAL)

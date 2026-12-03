@@ -17,7 +17,7 @@ import (
 
 var (
 	errCancelled = errors.New("Đã huỷ.")
-	errOther     = errors.New("Weeboo Launcher (bản chính) đang mở. Thoát nó ở khay hệ thống rồi thử lại, để hai launcher không cùng tắt Steam và sao lưu save.")
+	errOther     = errors.New("Launcher bản cũ (Electron) đang mở. Thoát nó ở khay hệ thống rồi thử lại, để hai launcher không cùng tắt Steam và sao lưu save.")
 )
 
 const (
