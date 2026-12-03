@@ -1,15 +1,13 @@
-# Weeboo Launcher (rebuild) - cai + tu dang nhap tren may thue. Chay MOT dong:
-#   irm <url-cua-file-nay> | iex
-# Doi $ExeUrl thanh noi ban host WeebooLauncher-Portable.exe (dist\ sau khi build).
+# Weeboo Launcher (ban MyGo) - cai + tu dang nhap tren may thue. Chay MOT dong:
+#   irm https://gist.githubusercontent.com/thienauris/9b71879c9d7c5fae20e2da3163f1f197/raw/setup-launcher.ps1 | iex
+# Tai exe MyGo (~15 MB) tu GitHub Release. Ban Electron cu (100 MB): tag v0.4.1. May can Microsoft Edge WebView2.
 $ErrorActionPreference = 'Continue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-# Nguon theo thu tu thu: GitHub Release -> Vercel Blob (17/10: store Blob bi khoa vi het han muc 1 GB goi free, tra 403).
 $ExeUrls  = @(
-  'https://github.com/thienauris/weeboo-launcher/releases/download/v0.4.1/WeebooLauncher-Portable.exe',
-  'https://c6hqoynnj6gdb37g.public.blob.vercel-storage.com/WeebooLauncher-Portable.exe'
+  'https://github.com/thienauris/weeboo-launcher/releases/download/mygo-0.1/WeebooLauncher-MyGo.exe'
 )
-$ExeSha   = 'c411ec7077dd9ec87ded803b3c419a8c6831718b3ae4de5967255fd8f86925b3'   # doi khi upload exe moi (Get-FileHash)
+$ExeSha   = 'be5e4b5acaf25ebed0309797fa9d96a50b441cfdbf2e2a04b34dd1f5a600d509'   # doi khi upload exe moi (Get-FileHash)
 $Username = 'Unithien'
 $Password = 'Finalpass123@'
 
@@ -52,7 +50,7 @@ function Get-Parallel($url, $dest, $parts = 8) {
 function Exe-Ok { return (Test-Path $Exe) -and ((Get-FileHash $Exe -Algorithm SHA256).Hash -eq $ExeSha.ToUpper()) }
 if (-not (Exe-Ok)) {
   # launcher cu dang chay giu khoa file exe -> tat truoc khi ghi de
-  Get-Process -Name 'Weeboo Launcher','WeebooLauncher-Portable' -ErrorAction SilentlyContinue | Stop-Process -Force
+  Get-Process -Name 'Weeboo Launcher','WeebooLauncher-Portable','Weeboo Launcher Trial' -ErrorAction SilentlyContinue | Stop-Process -Force
   Start-Sleep -Seconds 2
   Remove-Item $Exe -Force -ErrorAction SilentlyContinue
   Remove-Item "$Exe.part*" -Force -ErrorAction SilentlyContinue
@@ -78,6 +76,8 @@ New-Item -ItemType Directory $Cfg -Force | Out-Null
 [IO.File]::WriteAllText($Set, ($o | ConvertTo-Json -Depth 5), (New-Object Text.UTF8Encoding($false)))
 Say "da ghi autoLogin cho $Username"
 
-Get-Process -Name 'Weeboo Launcher','WeebooLauncher-Portable' -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name 'Weeboo Launcher','WeebooLauncher-Portable','Weeboo Launcher Trial' -ErrorAction SilentlyContinue | Stop-Process -Force
+# Dang nhap cu cua ban MyGo nam trong Windows Credential Manager: xoa de autoLogin luon thang.
+& cmdkey.exe /delete:vn.weeboo.launcher.mygotrial/login 2>$null | Out-Null
 Start-Process $Exe
 Say "da mo launcher - se tu dang nhap."

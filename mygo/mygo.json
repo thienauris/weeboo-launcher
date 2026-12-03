@@ -1,0 +1,7 @@
+{
+  "name": "Weeboo Launcher Trial",
+  "identifier": "vn.weeboo.launcher.mygotrial",
+  "version": "0.1.0",
+  "icon": "icon.png",
+  "out": "build"
+}
