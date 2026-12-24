@@ -73,6 +73,11 @@ const (
 	wsVisible     = 0x10000000
 	wsTabStop     = 0x00010000
 	bsPushButton  = 0x0000
+	wsVScroll     = 0x00200000
+	wsBorder      = 0x00800000
+	esMultiline   = 0x0004
+	esAutoVScroll = 0x0040
+	esReadOnly    = 0x0800
 	ssLeft        = 0x0000
 	ssEndEllipsis = 0x00004000
 
@@ -164,16 +169,18 @@ func copyU16(dst []uint16, s string) {
 // UI is the small window plus the tray icon. Every field below mu may be set
 // from any goroutine; the window thread picks changes up on wmAppUpdate.
 type UI struct {
-	hwnd       windows.HWND
-	icon       windows.Handle
-	font       uintptr
-	lblGPU     windows.HWND
-	lblStatus  windows.HWND
-	lblProg    windows.HWND
-	bar        windows.HWND
-	btns       map[int]windows.HWND
-	taskbarMsg uint32
-	hiddenOnce bool
+	hwnd         windows.HWND
+	icon         windows.Handle
+	font         uintptr
+	lblGPU       windows.HWND
+	lblStatus    windows.HWND
+	lblProg      windows.HWND
+	editDetails  windows.HWND
+	shownDetails string
+	bar          windows.HWND
+	btns         map[int]windows.HWND
+	taskbarMsg   uint32
+	hiddenOnce   bool
 
 	OnCommand func(id int)
 
@@ -181,7 +188,8 @@ type UI struct {
 	gpuText  string
 	status   string
 	progText string
-	prog     int // 0..1000
+	details  string // per-folder backup summary
+	prog     int    // 0..1000
 	busy     bool
 	ready    bool // GPU known: restore/backup allowed
 }
@@ -227,7 +235,7 @@ func (u *UI) Create(show bool) error {
 		dpi, _, _ = pGetDpiForSystem.Call()
 	}
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox)
-	rc := struct{ L, T, R, B int32 }{0, 0, int32(u.scale(dpi, 440)), int32(u.scale(dpi, 170))}
+	rc := struct{ L, T, R, B int32 }{0, 0, int32(u.scale(dpi, 560)), int32(u.scale(dpi, 360))}
 	pAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, 0)
 	w, h := rc.R-rc.L, rc.B-rc.T
 	sw, _, _ := pGetSystemMetrics.Call(0)
@@ -246,17 +254,21 @@ func (u *UI) Create(show bool) error {
 		pSendMessage.Call(h, wmSetFont, u.font, 1)
 		return windows.HWND(h)
 	}
-	u.lblGPU = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 10, 416, 20)
-	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 34, 416, 38)
-	u.bar = child("msctls_progress32", "", 0, 0, 12, 76, 416, 16)
+	u.lblGPU = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 10, 536, 20)
+	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 34, 536, 38)
+	u.bar = child("msctls_progress32", "", 0, 0, 12, 76, 536, 16)
 	pSendMessage.Call(uintptr(u.bar), pbmSetRange32, 0, 1000)
-	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 96, 416, 20)
+	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 96, 536, 20)
+	// read-only, scrollable, selectable so the summary can be copied or screenshotted
+	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 120, 536, 186)
+	mono, _, _ := pCreateFont.Call(uintptr(-int(u.scale(dpi, 13))), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Consolas"))))
+	pSendMessage.Call(uintptr(u.editDetails), wmSetFont, mono, 1) // columns line up
 	u.btns = map[int]windows.HWND{}
 	for i, b := range []struct {
 		id   int
 		text string
 	}{{idRestore, "Restore now"}, {idBackup, "Back up now"}, {idLog, "Open log"}, {idQuit, "Quit"}} {
-		u.btns[b.id] = child("BUTTON", b.text, bsPushButton|wsTabStop, b.id, 12+i*106, 128, 98, 30)
+		u.btns[b.id] = child("BUTTON", b.text, bsPushButton|wsTabStop, b.id, 12+i*136, 318, 128, 30)
 	}
 
 	u.trayAdd()
@@ -321,8 +333,12 @@ func (u *UI) SetStatus(s string) { u.Set(func(u *UI) { u.status = s }) }
 
 func (u *UI) apply() {
 	u.mu.Lock()
-	gpu, status, pt, prog, busy, ready := u.gpuText, u.status, u.progText, u.prog, u.busy, u.ready
+	gpu, status, pt, prog, busy, ready, details := u.gpuText, u.status, u.progText, u.prog, u.busy, u.ready, u.details
 	u.mu.Unlock()
+	if details != u.shownDetails { // only on change, so scrolling the box is not reset
+		u.shownDetails = details
+		pSetWindowText.Call(uintptr(u.editDetails), uintptr(unsafe.Pointer(u16(details))))
+	}
 	pSetWindowText.Call(uintptr(u.lblGPU), uintptr(unsafe.Pointer(u16(gpu))))
 	pSetWindowText.Call(uintptr(u.lblStatus), uintptr(unsafe.Pointer(u16(status))))
 	pSetWindowText.Call(uintptr(u.lblProg), uintptr(unsafe.Pointer(u16(pt))))

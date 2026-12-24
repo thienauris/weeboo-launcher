@@ -10,6 +10,8 @@ It is pure Go and Win32. It never starts `powershell.exe`, `cmd.exe` or any scri
 2. It reads the GPU and driver, then restores the newest matching cache from the cloud. The window shows progress. If the cloud has no cache for this GPU and driver yet, it says so and carries on.
 3. Play. When GTA V exits, ShaderSync waits 20 seconds and then uploads the cache, but only if it changed. It only shows tray notifications, never a window over the game. Closing the window (X) keeps it running in the tray. Use **Quit** to stop it.
 
+If the summary lists locked files you care about, close the programs holding them, or right-click `ShaderSync.exe` and choose **Run as administrator**.
+
 Buttons: **Restore now**, **Back up now** (uploads even if this session did not restore first), **Open log**, **Quit**. The same actions are in the tray icon's right-click menu.
 
 Log: `%LOCALAPPDATA%\ShaderSync\shadersync.log`.
@@ -21,7 +23,9 @@ Log: `%LOCALAPPDATA%\ShaderSync\shadersync.log`.
 - **Only changed caches are uploaded.** The fingerprint is a hash of every file's path, size and modified time. ShaderSync skips the upload when the fingerprint matches the last restore or backup, or the newest cloud copy.
 - **A bad session cannot replace a good cache.** If the cloud has a cache for this key and this session did not restore it (for example because there was no network), the automatic backup after the game is skipped. **Back up now** overrides this.
 - **Restore never deletes anything.** The archive is downloaded and every CRC is verified before any file is touched. Each file is written to a temporary name and then swapped in. Cache files that are not in the archive stay. If the newest archive is damaged, the next older one is tried.
-- **Locked files.** A file held open by another program is skipped and logged, both when packing and when restoring.
+- **Locked files.** Cache files are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, so files the driver, a browser or Steam keep open are still copied. A sharing violation is retried 4 times. After that, ShaderSync tries once more with `FILE_FLAG_BACKUP_SEMANTICS` and `SeBackupPrivilege`, which also reads files held with no sharing at all, but only when ShaderSync runs as administrator. Only a file that fails all of that is skipped. On restore, a file another program has open is left as it is.
+- **Backup summary.** After each backup, the window lists every cache folder with its file count and size, and names each skipped file, so you can screenshot it. The same summary goes into the log.
+- **GTA V running.** **Restore now** refuses with "Close GTA V first, then Restore" while GTA V is running.
 - **Network.** Uploads above 64 MB use multipart: each part is retried, and a failed upload is aborted, so the bucket never holds half an object. Downloads resume with HTTP Range. With no network, the error is shown and the app keeps running.
 - **Game detection.** ShaderSync checks the process list every 3 seconds for `GTA5.exe`, `GTA5_BE.exe`, `GTA5_Enhanced.exe`, `GTA5_Enhanced_BE.exe` and `PlayGTAV.exe`. If GTA V is already running when ShaderSync starts, it does not restore (the driver has those files open) and starts in the tray only.
 

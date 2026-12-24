@@ -14,6 +14,12 @@ import (
 // Keep is how many backups stay in the bucket per cache key.
 const Keep = 3
 
+// GameRunningError refuses a restore or backup while GTA V runs. Its text is
+// shown in the window as is.
+type GameRunningError struct{ Exe, Text string }
+
+func (e *GameRunningError) Error() string { return e.Text + " (" + e.Exe + " is running)." }
+
 // ErrBusy means another restore or backup is still running.
 var ErrBusy = errors.New("another restore or backup is still running")
 
@@ -28,6 +34,8 @@ type Engine struct {
 	// Progress reports a phase ("Downloading", "Unpacking", "Packing", "Uploading") and bytes.
 	Progress    func(phase string, done, total int64)
 	GameRunning func() (string, bool)
+	// Report gets the per-folder summary of a backup, for the window.
+	Report func(string)
 
 	mu    sync.Mutex
 	state state
@@ -111,7 +119,7 @@ func (e *Engine) Restore() (string, error) {
 	defer e.mu.Unlock()
 	e.loadState()
 	if exe, running := e.GameRunning(); running {
-		return "", fmt.Errorf("%s is running: close the game before restoring", exe)
+		return "", &GameRunningError{exe, "Close GTA V first, then Restore"}
 	}
 	versions, err := e.Versions()
 	if err != nil {
@@ -174,10 +182,11 @@ func (e *Engine) Backup(force bool) (string, error) {
 	defer e.mu.Unlock()
 	e.loadState()
 	if exe, running := e.GameRunning(); running {
-		return "", fmt.Errorf("%s is running: close the game first so the driver finishes writing its cache", exe)
+		return "", &GameRunningError{exe, "Close GTA V first, then Back up, so the driver finishes writing its cache"}
 	}
 	srcs := Sources(e.Env())
 	files := Scan(srcs, e.Logf)
+	e.report(Summary(srcs, files, nil))
 	if len(files) == 0 {
 		return "No shader cache files found, nothing to back up.", nil
 	}
@@ -208,6 +217,7 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("packing failed: %w", err)
 	}
+	e.report(Summary(srcs, written, skipped))
 	if len(written) == 0 {
 		return "", errors.New("every cache file is locked by another program, nothing uploaded")
 	}
@@ -237,11 +247,67 @@ func (e *Engine) Backup(force bool) (string, error) {
 		}
 	}
 	msg := fmt.Sprintf("Backed up %d cache files (%s compressed).", len(written), humanBytes(st.Size()))
-	if skipped > 0 {
-		msg += fmt.Sprintf(" %d locked files skipped (see log).", skipped)
+	if len(skipped) > 0 {
+		msg += fmt.Sprintf(" %d locked file(s) skipped (listed below).", len(skipped))
 	}
 	e.Logf("%s", msg)
 	return msg, nil
+}
+
+func (e *Engine) report(s string) {
+	if e.Report != nil {
+		e.Report(s)
+	}
+}
+
+// Summary lists, per cache folder, how many files and bytes went into the
+// backup, then the files that were skipped.
+func Summary(srcs []Source, files, skipped []FileRef) string {
+	type agg struct {
+		n    int
+		size int64
+	}
+	per := map[string]*agg{}
+	for _, f := range files {
+		a := per[f.Token]
+		if a == nil {
+			a = &agg{}
+			per[f.Token] = a
+		}
+		a.n++
+		a.size += f.Size
+	}
+	var b strings.Builder
+	labels := map[string]string{}
+	for _, s := range srcs {
+		labels[s.Token] = s.Label
+	}
+	b.WriteString("Cache folders:\r\n")
+	empty := 0
+	for _, s := range srcs {
+		a := per[s.Token]
+		if a == nil {
+			empty++
+			continue
+		}
+		fmt.Fprintf(&b, "  %-26s %5d files  %10s\r\n", s.Label, a.n, humanBytes(a.size))
+	}
+	if len(per) == 0 {
+		b.WriteString("  (no cache files found)\r\n")
+	}
+	fmt.Fprintf(&b, "  %d other cache folders are empty or not present.\r\n", empty)
+	if len(skipped) > 0 {
+		fmt.Fprintf(&b, "Skipped, locked by another program (%d):\r\n", len(skipped))
+		for i, f := range skipped {
+			if i == 40 {
+				fmt.Fprintf(&b, "  ... and %d more (see log)\r\n", len(skipped)-40)
+				break
+			}
+			fmt.Fprintf(&b, "  %s\\%s (%s)\r\n", labels[f.Token], f.Rel, humanBytes(f.Size))
+		}
+		b.WriteString("Tip: close the programs that hold them (browser, Steam overlay), or right-click\r\nShaderSync.exe > Run as administrator, which can copy locked files too.\r\n")
+	}
+	return b.String()
 }
 
 func humanBytes(n int64) string {

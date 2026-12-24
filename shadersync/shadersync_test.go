@@ -218,7 +218,7 @@ func TestZipRoundTrip(t *testing.T) {
 	zipPath := filepath.Join(t.TempDir(), "c.zip")
 	var last int64
 	written, skipped, err := WriteZip(zipPath, files, func(d, _ int64) { last = d }, nolog)
-	if err != nil || skipped != 0 || len(written) != len(files) || last != TotalSize(files) {
+	if err != nil || len(skipped) != 0 || len(written) != len(files) || last != TotalSize(files) {
 		t.Fatal(err, skipped, len(written), last)
 	}
 	if n, err := VerifyZip(zipPath); err != nil || n != len(files) {
@@ -254,6 +254,8 @@ func TestZipRoundTrip(t *testing.T) {
 }
 
 func TestZipSkipsLockedFile(t *testing.T) {
+	BackupSemantics = false // as on a non-elevated run
+	defer func() { BackupSemantics = true }()
 	e := fakeEnv(t.TempDir())
 	fillCache(t, e)
 	locked := filepath.Join(e.LocalAppData, `NVIDIA\DXCache\0002a938e20dbc89.toc`)
@@ -264,8 +266,12 @@ func TestZipSkipsLockedFile(t *testing.T) {
 	files := Scan(Sources(e), nolog)
 	zipPath := filepath.Join(t.TempDir(), "c.zip")
 	written, skipped, err := WriteZip(zipPath, files, nil, nolog)
-	if err != nil || skipped != 1 || len(written) != len(files)-1 {
+	if err != nil || len(skipped) != 1 || len(written) != len(files)-1 {
 		t.Fatal(err, skipped, len(written))
+	}
+	sum := Summary(Sources(e), written, skipped)
+	if !strings.Contains(sum, `NVIDIA DXCache\0002a938e20dbc89.toc`) || !strings.Contains(sum, "Skipped, locked by another program (1)") {
+		t.Fatal("summary must name the skipped file:\n" + sum)
 	}
 	if _, err := VerifyZip(zipPath); err != nil {
 		t.Fatal(err)
@@ -422,8 +428,8 @@ func TestEngineRoundTrip(t *testing.T) {
 
 	// a game that is running blocks both
 	eb.GameRunning = func() (string, bool) { return "GTA5_Enhanced.exe", true }
-	if _, err := eb.Restore(); err == nil {
-		t.Fatal("restore while the game runs")
+	if _, err := eb.Restore(); err == nil || !strings.HasPrefix(err.Error(), "Close GTA V first, then Restore") {
+		t.Fatal("restore while the game runs:", err)
 	}
 	if _, err := eb.Backup(true); err == nil {
 		t.Fatal("backup while the game runs")
@@ -458,5 +464,59 @@ func TestIsGameExe(t *testing.T) {
 	}
 	if _, running := RunningGame(); running {
 		t.Log("GTA V seems to be running on this PC")
+	}
+}
+
+// Files another program keeps open (the driver writing its cache, a browser,
+// Steam) are still copied, as long as it allows any sharing.
+func TestZipReadsFilesHeldOpen(t *testing.T) {
+	e := fakeEnv(t.TempDir())
+	fillCache(t, e)
+	held := filepath.Join(e.LocalAppData, `NVIDIA\DXCache\0002a938e20dbc89.toc`)
+	// like a writer that shares read and write but not delete
+	h, err := windows.CreateFile(u16(held), windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(h)
+	files := Scan(Sources(e), nolog)
+	written, skipped, err := WriteZip(filepath.Join(t.TempDir(), "c.zip"), files, nil, nolog)
+	if err != nil || len(skipped) != 0 || len(written) != len(files) {
+		t.Fatal(err, skipped)
+	}
+}
+
+// With no sharing at all, backup semantics still reads the file when the
+// process is elevated; otherwise the file is skipped.
+func TestZipExclusiveLockBackupSemantics(t *testing.T) {
+	e := fakeEnv(t.TempDir())
+	fillCache(t, e)
+	locked := filepath.Join(e.LocalAppData, `NVIDIA\DXCache\0002a938e20dbc89.toc`)
+	h, err := windows.CreateFile(u16(locked), windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := Scan(Sources(e), nolog)
+	_, skipped, err := WriteZip(filepath.Join(t.TempDir(), "c.zip"), files, nil, nolog)
+	windows.CloseHandle(h)
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	t.Logf("elevated=%v skipped=%d", elevated, len(skipped))
+	if err != nil || (elevated && len(skipped) != 0) || (!elevated && len(skipped) != 1) {
+		t.Fatal(err, skipped)
+	}
+}
+
+func TestSummary(t *testing.T) {
+	e := fakeEnv(t.TempDir())
+	fillCache(t, e)
+	srcs := Sources(e)
+	sum := Summary(srcs, Scan(srcs, nolog), nil)
+	for _, want := range []string{"NVIDIA DXCache                 2 files       98 KB", "D3DSCache                      1 files         3 B", "Steam shadercache 3240220      1 files         3 B", `LocalAppData\Rockstar Games\GTAV Enhanced     1 files`} {
+		if !strings.Contains(sum, want) {
+			t.Errorf("summary misses %q:\n%s", want, sum)
+		}
+	}
+	if strings.Contains(sum, "Skipped") {
+		t.Error(sum)
 	}
 }

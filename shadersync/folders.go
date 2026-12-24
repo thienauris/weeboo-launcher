@@ -15,6 +15,7 @@ import (
 // (another user name, Steam on another drive).
 type Source struct {
 	Token string
+	Label string // short name for the window, e.g. "NVIDIA DXCache"
 	Dir   string
 	// Match picks the files to keep (rel uses backslashes). nil keeps every file.
 	Match func(rel string) bool
@@ -64,14 +65,14 @@ func Sources(e Env) []Source {
 	la := e.LocalAppData
 	low := filepath.Join(filepath.Dir(la), "LocalLow")
 	s := []Source{
-		{Token: "nvidia-dxcache", Dir: filepath.Join(la, `NVIDIA\DXCache`)},
-		{Token: "nvidia-glcache", Dir: filepath.Join(la, `NVIDIA\GLCache`)},
-		{Token: "nvidia-dxcache-locallow", Dir: filepath.Join(low, `NVIDIA\PerDriverVersion\DXCache`)},
-		{Token: "d3dscache", Dir: filepath.Join(la, `D3DSCache`)},
+		{Token: "nvidia-dxcache", Label: "NVIDIA DXCache", Dir: filepath.Join(la, `NVIDIA\DXCache`)},
+		{Token: "nvidia-glcache", Label: "NVIDIA GLCache", Dir: filepath.Join(la, `NVIDIA\GLCache`)},
+		{Token: "nvidia-dxcache-locallow", Label: "NVIDIA DXCache (LocalLow)", Dir: filepath.Join(low, `NVIDIA\PerDriverVersion\DXCache`)},
+		{Token: "d3dscache", Label: "D3DSCache", Dir: filepath.Join(la, `D3DSCache`)},
 	}
 	for _, app := range steamApps {
 		if lib := steamLibFor(e.SteamLibs, app); lib != "" {
-			s = append(s, Source{Token: "steam-shadercache-" + app, Dir: filepath.Join(lib, `steamapps\shadercache`, app)})
+			s = append(s, Source{Token: "steam-shadercache-" + app, Label: "Steam shadercache " + app, Dir: filepath.Join(lib, `steamapps\shadercache`, app)})
 		}
 	}
 	for _, r := range rockstarDirs {
@@ -82,7 +83,7 @@ func Sources(e Env) []Source {
 		if base == "" {
 			continue
 		}
-		s = append(s, Source{Token: r.token, Dir: filepath.Join(base, r.rel), Match: RockstarMatch})
+		s = append(s, Source{Token: r.token, Label: map[string]string{"local": "LocalAppData", "docs": "Documents"}[r.base] + `\` + r.rel, Dir: filepath.Join(base, r.rel), Match: RockstarMatch})
 	}
 	return s
 }

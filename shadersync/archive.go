@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/klauspost/compress/flate"
@@ -100,11 +101,12 @@ func newZipWriter(w io.Writer) *zip.Writer {
 }
 
 // WriteZip packs files into dst. Files it cannot open (locked by a running
-// driver or app) are skipped and returned in skipped.
-func WriteZip(dst string, files []FileRef, progress func(done, total int64), logf func(string, ...any)) (written []FileRef, skipped int, err error) {
+// driver or app, even with full sharing and backup semantics) are skipped and
+// returned in skipped.
+func WriteZip(dst string, files []FileRef, progress func(done, total int64), logf func(string, ...any)) (written, skipped []FileRef, err error) {
 	out, err := os.Create(dst)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	z := newZipWriter(out)
 	total, done := TotalSize(files), int64(0)
@@ -112,10 +114,10 @@ func WriteZip(dst string, files []FileRef, progress func(done, total int64), log
 		ok, err := addFile(z, f)
 		if err != nil {
 			out.Close()
-			return nil, 0, err
+			return nil, nil, err
 		}
 		if ok != nil {
-			skipped++
+			skipped = append(skipped, f)
 			logf("skip locked/unreadable %s: %v", f.Abs, ok)
 		} else {
 			written = append(written, f)
@@ -127,7 +129,7 @@ func WriteZip(dst string, files []FileRef, progress func(done, total int64), log
 	}
 	if err := z.Close(); err != nil {
 		out.Close()
-		return nil, 0, err
+		return nil, nil, err
 	}
 	return written, skipped, out.Close()
 }
@@ -281,19 +283,61 @@ func extractOne(f *zip.File, dest string) error {
 	return err
 }
 
-// openShared opens a file for reading the way a polite reader should: it fails
-// with a sharing violation when another program (the driver, the game) holds
-// the file exclusively, instead of reading it mid-write.
+// BackupSemantics lets openShared fall back to FILE_FLAG_BACKUP_SEMANTICS with
+// SeBackupPrivilege, which reads files another program holds without sharing.
+// It only works when ShaderSync runs elevated (an admin token has the privilege).
+var BackupSemantics = true
+
+var backupPriv sync.Once
+
+// enableBackupPrivilege turns on SeBackupPrivilege if the token has it; a no-op otherwise.
+func enableBackupPrivilege() {
+	var tok windows.Token
+	if windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_ADJUST_PRIVILEGES|windows.TOKEN_QUERY, &tok) != nil {
+		return
+	}
+	defer tok.Close()
+	var luid windows.LUID
+	if windows.LookupPrivilegeValue(nil, windows.StringToUTF16Ptr("SeBackupPrivilege"), &luid) != nil {
+		return
+	}
+	tp := windows.Tokenprivileges{PrivilegeCount: 1}
+	tp.Privileges[0] = windows.LUIDAndAttributes{Luid: luid, Attributes: windows.SE_PRIVILEGE_ENABLED}
+	windows.AdjustTokenPrivileges(tok, false, &tp, 0, nil, nil)
+}
+
+// openShared opens a cache file for reading with FILE_SHARE_READ, WRITE and
+// DELETE, so files other programs keep open (the driver, a browser, Steam)
+// still open. A sharing violation is retried a few times, then tried once more
+// with backup semantics. Only if all of that fails is the file skipped.
 func openShared(path string) (*os.File, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
 	}
-	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	open := func(flags uint32) (windows.Handle, error) {
+		return windows.CreateFile(p, windows.GENERIC_READ, share, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_SEQUENTIAL_SCAN|flags, 0)
 	}
-	return os.NewFile(uintptr(h), path), nil
+	var h windows.Handle
+	for attempt := 0; attempt < 4; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		if h, err = open(0); err == nil {
+			return os.NewFile(uintptr(h), path), nil
+		}
+		if err != windows.ERROR_SHARING_VIOLATION && err != windows.ERROR_LOCK_VIOLATION {
+			break
+		}
+	}
+	if BackupSemantics && (err == windows.ERROR_SHARING_VIOLATION || err == windows.ERROR_LOCK_VIOLATION || err == windows.ERROR_ACCESS_DENIED) {
+		backupPriv.Do(enableBackupPrivilege)
+		if h2, err2 := open(windows.FILE_FLAG_BACKUP_SEMANTICS); err2 == nil {
+			return os.NewFile(uintptr(h2), path), nil
+		}
+	}
+	return nil, &os.PathError{Op: "open", Path: path, Err: err}
 }
 
 func replaceFile(from, to string) error {

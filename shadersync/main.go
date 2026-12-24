@@ -5,16 +5,18 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -43,6 +45,10 @@ func main() {
 		TempDir:     os.TempDir(),
 		Logf:        log.Logf,
 		GameRunning: RunningGame,
+	}
+	eng.Report = func(text string) {
+		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
+		ui.Set(func(u *UI) { u.details = text })
 	}
 	eng.Progress = func(phase string, done, total int64) {
 		ui.Set(func(u *UI) {
@@ -112,7 +118,10 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 	msg, err := fn()
 	a.ui.Set(func(u *UI) {
 		u.busy, u.prog, u.progText = false, 0, ""
-		if err != nil {
+		var gr *GameRunningError
+		if errors.As(err, &gr) {
+			u.status = err.Error() // "Close GTA V first, then Restore (...)"
+		} else if err != nil {
 			u.status = what + " failed: " + err.Error()
 		} else {
 			u.status = msg
@@ -132,7 +141,7 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 // startup restores the cache, then watches GTA V and backs up after it exits.
 func (a *App) startup() {
 	if exe, running := RunningGame(); running {
-		a.ui.SetStatus(exe + " is already running, so the cache was not restored. It will be backed up after the game exits.")
+		a.ui.SetStatus("Close GTA V first, then Restore. " + exe + " was already running, so the cache was not restored. It will be backed up after the game exits.")
 		a.log.Logf("%s already running at start: restore skipped", exe)
 	} else {
 		a.run("Restore", a.eng.Restore, true)
