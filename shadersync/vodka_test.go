@@ -175,26 +175,36 @@ func TestVodkaBigSubs(t *testing.T) {
 	if strings.Join(names, ",") != "shaders,pipelines,dstorage,images,files" || subs[2].Size != 10 || !subs[2].Big || subs[0].Big {
 		t.Fatalf("%+v", subs)
 	}
-	if !BigFits(subs) {
-		t.Fatal("15 bytes fit under 2 GB")
+	if !subs[3].Skip || subs[2].Skip {
+		t.Fatalf("images is skipped, dstorage is not: %+v", subs)
 	}
-	defer func(l int64) { VodkaBigLimit = l }(VodkaBigLimit)
-	VodkaBigLimit = 15
-	if BigFits(subs) || bigSize(cache) != 15 {
-		t.Fatal("15 bytes do not fit under 15")
+	if !BigFits(subs) {
+		t.Fatal("10 bytes fit under 2 GB")
 	}
 	v := VodkaInfo{CacheDir: cache}
-	keep := v.Source(false).Match
-	for rel, want := range map[string]bool{`shaders\s1`: true, `pipelines\p1`: true, `warm-manifest-v1.bin`: true, `dstorage\data.bin`: false, `Images\GTA6.exe`: false, `dstorage`: true} {
-		if keep(rel) != want {
-			t.Error(rel, want)
+	check := func(big bool, want map[string]bool) {
+		t.Helper()
+		keep := v.Source(big).Match
+		for rel, w := range want {
+			if keep(rel) != w {
+				t.Error(big, rel, w)
+			}
 		}
 	}
-	if v.Source(true).Match != nil {
-		t.Fatal("big fits: every file")
+	// dstorage fits: only images is left out
+	check(true, map[string]bool{`shaders\s1`: true, `pipelines\p1`: true, `warm-manifest-v1.bin`: true, `dstorage\data.bin`: true, `Images\GTA6.exe`: false, `images`: true})
+	defer func(l int64) { VodkaBigLimit = l }(VodkaBigLimit)
+	VodkaBigLimit = 10
+	if BigFits(subs) || bigSize(cache) != 10 {
+		t.Fatal("10 bytes do not fit under 10")
 	}
-	line := subsLine(subs, false, func(n string) bool { return n == "images" })
-	if line != "Backed up: shaders 6 B, pipelines 4 B, images 5 B (ticked), files 1 B  |  Not backed up (dstorage + images over 2 GB, tick in Find caches): dstorage 10 B" {
+	check(false, map[string]bool{`shaders\s1`: true, `pipelines\p1`: true, `warm-manifest-v1.bin`: true, `dstorage\data.bin`: false, `images\GTA6.exe`: false, `dstorage`: true})
+	line := subsLine(subs, false, func(string) bool { return false })
+	if line != "Backed up: shaders 6 B, pipelines 4 B, files 1 B  |  Not backed up (tick in Find caches): dstorage 10 B (over 2 GB), images 5 B (Vodka rebuilds it)" {
+		t.Fatal(line)
+	}
+	line = subsLine(subs, true, func(n string) bool { return n == "images" })
+	if line != "Backed up: shaders 6 B, pipelines 4 B, dstorage 10 B, images 5 B (ticked), files 1 B" {
 		t.Fatal(line)
 	}
 }

@@ -38,6 +38,9 @@ type Config struct {
 	// finds the exe, or at least uses the same cache key.
 	VodkaExe     string `json:"vodkaExe,omitempty"`
 	VodkaVersion string `json:"vodkaVersion,omitempty"`
+	// VodkaBuild is the VODKA-BUILD-ID of that vodka.exe: the remembered version
+	// is only used for the same build.
+	VodkaBuild string `json:"vodkaBuild,omitempty"`
 	// GamePath is the exe the owner picked, GameFolder the folder picked in "Find caches".
 	// Both are portable and used to find the Vodka version.
 	GamePath   string `json:"gamePath,omitempty"`

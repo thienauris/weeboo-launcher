@@ -352,6 +352,42 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
+// ListUploads lists unfinished multipart uploads under prefix.
+func (r R2) ListUploads(prefix string) ([]Upload, error) {
+	var out []Upload
+	for keyMarker, idMarker := "", ""; ; {
+		q := map[string]string{"uploads": "", "prefix": prefix, "max-uploads": "1000"}
+		if keyMarker != "" {
+			q["key-marker"], q["upload-id-marker"] = keyMarker, idMarker
+		}
+		res, err := r.do("GET", "", q, nil, 0, "", nil, time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Upload             []Upload
+			IsTruncated        bool
+			NextKeyMarker      string
+			NextUploadIdMarker string
+		}
+		err = xml.NewDecoder(res.Body).Decode(&page)
+		res.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page.Upload...)
+		if !page.IsTruncated || page.NextKeyMarker == "" {
+			return out, nil
+		}
+		keyMarker, idMarker = page.NextKeyMarker, page.NextUploadIdMarker
+	}
+}
+
+// AbortUpload aborts one unfinished multipart upload and frees its parts.
+func (r R2) AbortUpload(key, id string) error {
+	return drain(r.do("DELETE", key, map[string]string{"uploadId": id}, nil, 0, "", nil, time.Minute))
+}
+
 // Del deletes key.
 func (r R2) Del(key string) error {
 	return drain(r.do("DELETE", key, nil, nil, 0, "", nil, time.Minute))

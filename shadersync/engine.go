@@ -11,8 +11,14 @@ import (
 	"time"
 )
 
-// Keep is how many backups stay in the bucket per cache key.
-const Keep = 3
+// Keep is how many backups stay in the bucket per cache key. The new archive
+// is uploaded and checked before the older one is deleted, so a failed upload
+// never leaves the key without a backup.
+const Keep = 1
+
+// StaleUpload is how old an unfinished multipart upload must be before it is
+// aborted (its parts cost storage but are never seen in a listing).
+const StaleUpload = 24 * time.Hour
 
 // GameRunningError refuses a restore or backup while the game runs. Its text is
 // shown in the window as is.
@@ -23,11 +29,40 @@ func (e *GameRunningError) Error() string { return e.Text + " (" + e.Exe + " is 
 // ErrBusy means another restore or backup is still running.
 var ErrBusy = errors.New("another restore or backup is still running")
 
+// BusyError names the job that is still running; errors.Is(err, ErrBusy) holds.
+type BusyError struct{ Job string }
+
+func (e *BusyError) Error() string        { return e.Job + " already in progress" }
+func (e *BusyError) Is(target error) bool { return target == ErrBusy }
+
+// Busy reports whether a restore or backup is running.
+func (e *Engine) Busy() bool {
+	if e.mu.TryLock() {
+		e.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+// lock takes the engine for job, or says which job holds it.
+func (e *Engine) lock(job string) error {
+	if !e.mu.TryLock() {
+		e.jobMu.Lock()
+		defer e.jobMu.Unlock()
+		return &BusyError{Job: e.job}
+	}
+	e.jobMu.Lock()
+	e.job = job
+	e.jobMu.Unlock()
+	return nil
+}
+
 // Engine restores and backs up the cache of one GPU/driver key.
 type Engine struct {
 	Store    Store
 	Env      func() Env
 	Key      string // CacheKey
+	Fallback string // restored from when Key has no backup yet, "" for none
 	StateDir string
 	TempDir  string
 	Logf     func(string, ...any)
@@ -42,6 +77,8 @@ type Engine struct {
 	Profile func() []Source
 
 	mu    sync.Mutex
+	jobMu sync.Mutex
+	job   string // the job holding mu, for BusyError
 	state state
 }
 
@@ -82,14 +119,16 @@ func (e *Engine) progress(phase string, done, total int64) {
 }
 
 // Versions lists this key's backups, newest first.
-func (e *Engine) Versions() ([]Version, error) {
-	objs, err := e.Store.List(Prefix + e.Key + "/")
+func (e *Engine) Versions() ([]Version, error) { return e.versionsOf(e.Key) }
+
+func (e *Engine) versionsOf(key string) ([]Version, error) {
+	objs, err := e.Store.List(Prefix + key + "/")
 	if err != nil {
 		return nil, err
 	}
 	var v []Version
 	for _, o := range objs {
-		if k, stamp, fp, ok := ParseObjectKey(o.Key); ok && k == e.Key {
+		if k, stamp, fp, ok := ParseObjectKey(o.Key); ok && k == key {
 			v = append(v, Version{Key: o.Key, Stamp: stamp, FP: fp, Size: o.Size})
 		}
 	}
@@ -117,8 +156,8 @@ func targets(srcs []Source) map[string]string {
 // Restore puts the newest verified backup for this key into the cache folders.
 // It returns a one-line summary for the user.
 func (e *Engine) Restore() (string, error) {
-	if !e.mu.TryLock() {
-		return "", ErrBusy
+	if err := e.lock("Restore"); err != nil {
+		return "", err
 	}
 	defer e.mu.Unlock()
 	e.loadState()
@@ -128,6 +167,16 @@ func (e *Engine) Restore() (string, error) {
 	versions, err := e.Versions()
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
+	}
+	if len(versions) == 0 && e.Fallback != "" {
+		// a backup made before the Vodka version could be read: same GPU and
+		// driver, so the driver cache matches; Vodka checks its own entries
+		if versions, err = e.versionsOf(e.Fallback); err != nil {
+			return "", fmt.Errorf("cannot reach the cloud: %w", err)
+		}
+		if len(versions) > 0 {
+			e.Logf("no backup for %s yet, using the one for %s", e.Key, e.Fallback)
+		}
 	}
 	if len(versions) == 0 {
 		return "No cloud cache for " + e.Key + " yet. It will be backed up after you play.", nil
@@ -180,8 +229,8 @@ func (e *Engine) restoreOne(v Version) (string, error) {
 // force it also refuses to replace a cloud cache this session never restored,
 // so a failed restore cannot push a near-empty cache over a good one.
 func (e *Engine) Backup(force bool) (string, error) {
-	if !e.mu.TryLock() {
-		return "", ErrBusy
+	if err := e.lock("Backup"); err != nil {
+		return "", err
 	}
 	defer e.mu.Unlock()
 	e.loadState()
@@ -237,12 +286,19 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if err := e.Store.Put(key, zipPath, func(d, t int64) { e.progress("Uploading", d, t) }); err != nil {
 		return "", fmt.Errorf("upload failed, the cloud copy was not changed: %w", err)
 	}
+	restoredFrom := e.state.Restored
 	e.state.LastFP, e.state.Restored = fp, key
 	e.saveState()
 
-	// keep the newest Keep backups (the one just uploaded included)
-	if old := versions; len(old) >= Keep {
-		for _, v := range old[Keep-1:] {
+	// Only once the new archive is in the bucket at full size are older ones
+	// deleted, keeping the newest Keep (the one just uploaded included).
+	if err := e.checkUploaded(key, st.Size()); err != nil {
+		e.Logf("kept the older backups: %v", err)
+	} else if len(versions) >= Keep {
+		for _, v := range versions[Keep-1:] {
+			if v.Key == key {
+				continue
+			}
 			if err := e.Store.Del(v.Key); err != nil {
 				e.Logf("could not delete old backup %s: %v", v.Key, err)
 			} else {
@@ -250,12 +306,87 @@ func (e *Engine) Backup(force bool) (string, error) {
 			}
 		}
 	}
+	// the fallback backup this session restored from is now part of the new one
+	if k, _, _, ok := ParseObjectKey(restoredFrom); ok && e.Fallback != "" && k == e.Fallback && e.checkUploaded(key, st.Size()) == nil {
+		if err := e.Store.Del(restoredFrom); err != nil {
+			e.Logf("could not delete old backup %s: %v", restoredFrom, err)
+		} else {
+			e.Logf("deleted old backup %s (replaced by %s)", restoredFrom, key)
+		}
+	}
+	e.abortStale()
 	msg := fmt.Sprintf("Backed up %d cache files (%s compressed).", len(written), humanBytes(st.Size()))
 	if len(skipped) > 0 {
 		msg += fmt.Sprintf(" %d locked file(s) skipped (listed below).", len(skipped))
 	}
 	e.Logf("%s", msg)
 	return msg, nil
+}
+
+// checkUploaded confirms key is listed in the bucket with the size uploaded.
+func (e *Engine) checkUploaded(key string, size int64) error {
+	objs, err := e.Store.List(key)
+	if err != nil {
+		return fmt.Errorf("cannot check the upload: %w", err)
+	}
+	for _, o := range objs {
+		if o.Key == key {
+			if o.Size != size {
+				return fmt.Errorf("uploaded %s is %d bytes in the bucket, %d expected", key, o.Size, size)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("uploaded %s is not listed in the bucket", key)
+}
+
+// Uploads is a Store that can list and abort unfinished multipart uploads.
+type Uploads interface {
+	ListUploads(prefix string) ([]Upload, error)
+	AbortUpload(key, id string) error
+}
+
+// Upload is an unfinished multipart upload.
+type Upload struct {
+	Key       string    `xml:"Key"`
+	ID        string    `xml:"UploadId"`
+	Initiated time.Time `xml:"Initiated"`
+}
+
+// abortStale aborts ShaderSync's multipart uploads started more than
+// StaleUpload ago (a PC that was shut down mid-upload leaves its parts behind).
+func (e *Engine) abortStale() {
+	u, ok := e.Store.(Uploads)
+	if !ok {
+		return
+	}
+	n, err := AbortStale(u, Prefix, time.Now().Add(-StaleUpload), e.Logf)
+	if err != nil {
+		e.Logf("could not list unfinished uploads: %v", err)
+	} else if n > 0 {
+		e.Logf("aborted %d unfinished upload(s) older than %s", n, StaleUpload)
+	}
+}
+
+// AbortStale aborts the uploads under prefix started before cutoff.
+func AbortStale(u Uploads, prefix string, cutoff time.Time, logf func(string, ...any)) (int, error) {
+	list, err := u.ListUploads(prefix)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, up := range list {
+		if !strings.HasPrefix(up.Key, prefix) || up.Initiated.IsZero() || !up.Initiated.Before(cutoff) {
+			continue
+		}
+		if err := u.AbortUpload(up.Key, up.ID); err != nil {
+			logf("could not abort upload %s: %v", up.Key, err)
+			continue
+		}
+		logf("aborted unfinished upload %s from %s", up.Key, up.Initiated.Format(time.RFC3339))
+		n++
+	}
+	return n, nil
 }
 
 func (e *Engine) sources() []Source {
@@ -279,9 +410,13 @@ func scanAll(srcs []Source, logf func(string, ...any)) []FileRef {
 
 // SetKey switches the cache key (a new game or Vodka version). It waits for a
 // running restore or backup to finish first.
-func (e *Engine) SetKey(key string) {
+func (e *Engine) SetKey(key string) { e.SetKeys(key, "") }
+
+// SetKeys sets the cache key and the key restored from when it has no backup
+// yet (gpu/driver for a gpu/driver/vodka-<version> key).
+func (e *Engine) SetKeys(key, fallback string) {
 	e.mu.Lock()
-	e.Key = key
+	e.Key, e.Fallback = key, fallback
 	e.mu.Unlock()
 }
 

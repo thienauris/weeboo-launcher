@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
@@ -111,4 +112,104 @@ func TestR2PublishExe(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Log("7-day link:", Presign(Prefix+"ShaderSync.exe", 7*24*time.Hour))
+}
+
+// TestR2Inventory lists the whole bucket (read only): every ShaderSync object,
+// unfinished uploads, and the total size per top-level prefix.
+// Run: $env:SHADERSYNC_R2 = "1"; go test -count=1 -run Inventory -v
+func TestR2Inventory(t *testing.T) {
+	if os.Getenv("SHADERSYNC_R2") == "" {
+		t.Skip("set SHADERSYNC_R2=1 to use the real bucket")
+	}
+	r := R2{}
+	all, err := r.List("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total int64
+	per := map[string][2]int64{}
+	for _, o := range all {
+		total += o.Size
+		top, _, _ := strings.Cut(o.Key, "/")
+		p := per[top]
+		per[top] = [2]int64{p[0] + 1, p[1] + o.Size}
+		if strings.HasPrefix(o.Key, Prefix) {
+			t.Logf("object %-100s %12d  %s", o.Key, o.Size, o.Modified.Format(time.RFC3339))
+		}
+	}
+	for k, v := range per {
+		t.Logf("prefix %-30s %6d objects %s", k+"/", v[0], humanBytes(v[1]))
+	}
+	t.Logf("bucket total: %d objects, %s (%d bytes)", len(all), humanBytes(total), total)
+	ups, err := r.ListUploads("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range ups {
+		t.Logf("unfinished upload %s started %s", u.Key, u.Initiated.Format(time.RFC3339))
+	}
+	t.Logf("%d unfinished uploads", len(ups))
+}
+
+// TestR2UploadProgress lists the parts of each unfinished upload (read only).
+func TestR2UploadProgress(t *testing.T) {
+	if os.Getenv("SHADERSYNC_R2") == "" {
+		t.Skip("set SHADERSYNC_R2=1 to use the real bucket")
+	}
+	r := R2{}
+	ups, err := r.ListUploads(Prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range ups {
+		res, err := r.do("GET", u.Key, map[string]string{"uploadId": u.ID, "max-parts": "1000"}, nil, 0, "", nil, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page struct {
+			Part []struct {
+				PartNumber   int
+				Size         int64
+				LastModified time.Time
+			}
+		}
+		err = xml.NewDecoder(res.Body).Decode(&page)
+		res.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int64
+		var last time.Time
+		for _, p := range page.Part {
+			n += p.Size
+			if p.LastModified.After(last) {
+				last = p.LastModified
+			}
+		}
+		t.Logf("%s: %d parts, %s uploaded, last part %s", u.Key, len(page.Part), humanBytes(n), last.Format(time.RFC3339))
+	}
+}
+
+// TestR2DeleteBackups deletes the backups named in SHADERSYNC_DELETE
+// (comma-separated). Only shader-cache backup zips are accepted, never
+// config.json, ShaderSync.exe or anything outside shadersync/.
+func TestR2DeleteBackups(t *testing.T) {
+	list := os.Getenv("SHADERSYNC_DELETE")
+	if os.Getenv("SHADERSYNC_R2") == "" || list == "" {
+		t.Skip("set SHADERSYNC_R2=1 and SHADERSYNC_DELETE=<keys>")
+	}
+	for _, k := range strings.Split(list, ",") {
+		k = strings.TrimSpace(k)
+		if _, _, _, ok := ParseObjectKey(k); !ok || !strings.HasSuffix(k, ".zip") {
+			t.Fatalf("refusing %q: not a ShaderSync backup", k)
+		}
+		objs, err := R2{}.List(k)
+		if err != nil || len(objs) != 1 || objs[0].Key != k {
+			t.Fatalf("%q not found: %v %v", k, objs, err)
+		}
+		if err := (R2{}).Del(k); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("deleted %s (%s)", k, humanBytes(objs[0].Size))
+	}
 }

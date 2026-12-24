@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.4"
+const version = "1.0.5"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -140,7 +140,7 @@ func (a *App) profile() []Source {
 	return []Source{a.vodka.Source(bigSize(a.vodka.CacheDir) < VodkaBigLimit)}
 }
 
-// bigSize is the combined size of the cache's dstorage and images folders.
+// bigSize is the size of the cache's dstorage folder (VodkaBigSubs).
 func bigSize(cache string) int64 {
 	var n int64
 	for _, b := range VodkaBigSubs {
@@ -221,7 +221,12 @@ func (a *App) applyConfig() {
 	}
 	v := FindVodka(env, a.getenv, dirs)
 	if v.Version == "" && c.VodkaVersion != "" && !c.VodkaOff {
-		v.Version, v.VersionFrom = c.VodkaVersion, "the last PC (vodka.exe not found here yet)"
+		switch {
+		case v.Exe == "" || !fileExists(v.Exe):
+			v.Version, v.VersionFrom = c.VodkaVersion, "the last PC (vodka.exe not found here yet)"
+		case v.Build != "" && v.Build == c.VodkaBuild:
+			v.Version, v.VersionFrom = c.VodkaVersion, "the last PC (same vodka.exe build)"
+		}
 	}
 	remembered := c.VodkaCache
 	if remembered == "" && c.VodkaCacheBeside { // 1.0.3 settings
@@ -244,8 +249,8 @@ func (a *App) applyConfig() {
 		a.cfg.VodkaExe = p
 		save = true
 	}
-	if v.Version != "" && v.VersionFrom != "" && !strings.HasPrefix(v.VersionFrom, "the last PC") && v.Version != a.cfg.VodkaVersion {
-		a.cfg.VodkaVersion = v.Version
+	if v.Version != "" && v.VersionFrom != "" && !strings.HasPrefix(v.VersionFrom, "the last PC") && (v.Version != a.cfg.VodkaVersion || v.Build != a.cfg.VodkaBuild) {
+		a.cfg.VodkaVersion, a.cfg.VodkaBuild = v.Version, v.Build
 		save = true
 	}
 	if p := v.PortableCache(env); active && p != "" && v.CacheHow != RememberHow && !strings.HasSuffix(v.CacheHow, "not created yet") && !strings.EqualFold(p, a.cfg.VodkaCache) {
@@ -254,14 +259,27 @@ func (a *App) applyConfig() {
 	}
 	a.cfgMu.Unlock()
 
-	key := a.keyPrefix + CacheKeyVodka(a.gpu, v.Version)
-	a.eng.SetKey(key)
+	tag := v.Version
+	if tag == "" && active && v.Build != "" {
+		tag = "build-" + shortBuild(v.Build) // no version anywhere: the build still separates caches
+	}
+	key := a.keyPrefix + CacheKeyVodka(a.gpu, tag)
+	fallback := ""
+	if tag != "" {
+		fallback = a.keyPrefix + CacheKey(a.gpu)
+	}
+	a.eng.SetKeys(key, fallback)
 	game := "Game: " + strings.Join(GameExes(), ", ")
 	if v.Version != "" {
 		game += "  |  Vodka " + v.Version
 		a.log.Logf("Vodka %s (from %s)", v.Version, v.VersionFrom)
+	} else if active && v.Build != "" {
+		game += "  |  Vodka build " + shortBuild(v.Build) + " (version not found)"
 	} else if active {
 		game += "  |  Vodka version not found"
+	}
+	if v.Build != "" {
+		a.log.Logf("Vodka build %s", v.Build)
 	}
 	a.log.Logf("cache key %s, watching %v", key, GameExes())
 	var more []Source
@@ -317,12 +335,14 @@ func subsLine(subs []VodkaSub, bigFits bool, ticked func(string) bool) string {
 	for _, s := range subs {
 		t := s.Name + " " + humanBytes(s.Size)
 		switch {
-		case !s.Big || bigFits:
+		case !s.Skip && (!s.Big || bigFits):
 			in = append(in, t)
 		case ticked(s.Name):
 			in = append(in, t+" (ticked)")
+		case s.Skip:
+			out = append(out, t+" (Vodka rebuilds it)")
 		default:
-			out = append(out, t)
+			out = append(out, t+" (over 2 GB)")
 		}
 	}
 	if len(in)+len(out) == 0 {
@@ -330,7 +350,7 @@ func subsLine(subs []VodkaSub, bigFits bool, ticked func(string) bool) string {
 	}
 	line := "Backed up: " + strings.Join(in, ", ")
 	if len(out) > 0 {
-		line += "  |  Not backed up (dstorage + images over 2 GB, tick in Find caches): " + strings.Join(out, ", ")
+		line += "  |  Not backed up (tick in Find caches): " + strings.Join(out, ", ")
 	}
 	return line
 }
@@ -344,6 +364,17 @@ func vodkaLine(v VodkaInfo, active, off bool, size string) string {
 		return "Vodka: not found. Pick vodka.exe with Game... to back up its shader cache."
 	}
 	return fmt.Sprintf("Vodka cache: %s  |  %s  |  %s", v.CacheDir, size, v.CacheHow)
+}
+
+// shortBuild is the commit part of a build ID ("3c0e1f2a9b7d-20261220..." -> "3c0e1f2a9b7d").
+func shortBuild(id string) string {
+	if c, _, ok := strings.Cut(id, "-"); ok && c != "" {
+		id = c
+	}
+	if len(id) > 16 {
+		id = id[:16]
+	}
+	return id
 }
 
 func containsFold(list []string, s string) bool {
@@ -489,14 +520,18 @@ func (a *App) scan() {
 		rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
 		listed[strings.ToLower(m.Portable)] = true
 	}
-	if active && v.CacheDir != "" && bigSize(v.CacheDir) >= VodkaBigLimit { // too big to take by default: offered
-		for _, b := range VodkaBigSubs {
+	if active && v.CacheDir != "" { // left out by default: offered unticked
+		offer := append([]string(nil), VodkaSkipSubs...)
+		if bigSize(v.CacheDir) >= VodkaBigLimit {
+			offer = append(offer, VodkaBigSubs...)
+		}
+		for _, b := range offer {
 			d := filepath.Join(v.CacheDir, b)
 			if !dirExists(d) {
 				continue
 			}
 			m := measure(d)
-			m.Portable, m.Reason = env.Portable(d), "vodka "+b+" (large)"
+			m.Portable, m.Reason = env.Portable(d), "vodka "+b
 			rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
 			listed[strings.ToLower(m.Portable)] = true
 		}
@@ -565,8 +600,34 @@ func (a *App) findCommand(id int, rows []FindRow) {
 
 // run does one restore or backup, showing progress and the result.
 func (a *App) run(what string, fn func() (string, error), notify bool) (string, error) {
+	msg, err := a.runJob(what, fn)
+	if busy := (*BusyError)(nil); errors.As(err, &busy) {
+		// another job holds the engine: say so, leave its progress alone
+		a.log.Logf("%s pressed while %s", what, busy.Error())
+		a.ui.SetStatus(busy.Error() + ".")
+		return "", err
+	}
+	if err != nil {
+		a.log.Logf("%s failed: %v", what, err)
+		if notify {
+			a.ui.Notify("ShaderSync: "+what+" failed", err.Error(), true)
+		}
+	} else if notify {
+		a.ui.Notify("ShaderSync", msg, false)
+	}
+	return msg, err
+}
+
+// runJob runs fn with the progress bar and shows its result.
+func (a *App) runJob(what string, fn func() (string, error)) (string, error) {
+	if a.eng.Busy() { // do not touch the running job's progress
+		return fn()
+	}
 	a.ui.Set(func(u *UI) { u.busy, u.status, u.prog, u.progText = true, what+" in progress...", 0, "" })
 	msg, err := fn()
+	if errors.Is(err, ErrBusy) {
+		return msg, err
+	}
 	go a.measureVodka() // a restore may have just created it
 	a.ui.Set(func(u *UI) {
 		u.busy, u.prog, u.progText = false, 0, ""
@@ -579,14 +640,6 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 			u.status = msg
 		}
 	})
-	if err != nil {
-		a.log.Logf("%s failed: %v", what, err)
-		if notify && err != ErrBusy {
-			a.ui.Notify("ShaderSync: "+what+" failed", err.Error(), true)
-		}
-	} else if notify {
-		a.ui.Notify("ShaderSync", msg, false)
-	}
 	return msg, err
 }
 
