@@ -101,7 +101,7 @@ func TestR2CleanTestKeys(t *testing.T) {
 }
 
 // TestR2PublishExe uploads the built exe to shadersync/ShaderSync.exe.
-// Run: $env:SHADERSYNC_R2 = "1"; $env:SHADERSYNC_PUBLISH = "D:\dev\shadersync\ShaderSync.exe"; go test -run PublishExe -v
+// Run: $env:SHADERSYNC_R2 = "1"; $env:SHADERSYNC_PUBLISH = "D:\dev\shadersync\ShaderSync.exe"; go test -count=1 -run PublishExe -v
 func TestR2PublishExe(t *testing.T) {
 	exe := os.Getenv("SHADERSYNC_PUBLISH")
 	if os.Getenv("SHADERSYNC_R2") == "" || exe == "" {

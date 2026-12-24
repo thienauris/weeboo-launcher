@@ -54,8 +54,8 @@ go build -trimpath -ldflags "-H windowsgui -s -w" -o build/ShaderSync.exe .
 Tests that use the real bucket only run when you ask for them:
 
 ```powershell
-$env:SHADERSYNC_R2 = "1"; go test -run R2RoundTrip -v     # back up a fake cache under a _test key, restore it, delete it
-$env:SHADERSYNC_R2 = "1"; go test -run CleanTestKeys -v   # delete leftover shadersync/_test-* keys
+$env:SHADERSYNC_R2 = "1"; go test -count=1 -run R2RoundTrip -v     # back up a fake cache under a _test key, restore it, delete it
+$env:SHADERSYNC_R2 = "1"; go test -count=1 -run CleanTestKeys -v  # delete leftover shadersync/_test-* keys
 ```
 
 To try the real exe without touching your own caches, set `SHADERSYNC_TEST_ROOT` to an empty folder. It then uses fake `Local`, `Docs` and `Steam` folders inside it and a `_test-` key. Clean up with `CleanTestKeys` afterwards.
