@@ -178,6 +178,7 @@ type UI struct {
 	lblGPU       windows.HWND
 	lblGame      windows.HWND
 	lblVodka     windows.HWND
+	lblVodkaSubs windows.HWND
 	inst         uintptr
 	dpi          uintptr
 	find         findWindow
@@ -196,6 +197,7 @@ type UI struct {
 	gpuText   string
 	gameText  string
 	vodkaText string
+	vodkaSubs string
 	status    string
 	progText  string
 	details   string // per-folder backup summary
@@ -271,12 +273,13 @@ func (u *UI) Create(show bool) error {
 	u.lblGPU = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 10, W, 20)
 	u.lblGame = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 32, W, 20)
 	u.lblVodka = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 54, W, 20)
-	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 78, W, 38)
-	u.bar = child("msctls_progress32", "", 0, 0, 12, 120, W, 16)
+	u.lblVodkaSubs = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 74, W, 20)
+	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 96, W, 38)
+	u.bar = child("msctls_progress32", "", 0, 0, 12, 136, W, 16)
 	pSendMessage.Call(uintptr(u.bar), pbmSetRange32, 0, 1000)
-	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 140, W, 20)
+	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 156, W, 20)
 	// read-only, scrollable, selectable so the summary can be copied or screenshotted
-	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 164, W, 190)
+	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 180, W, 174)
 	mono, _, _ := pCreateFont.Call(uintptr(-int(u.scale(dpi, 13))), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Consolas"))))
 	pSendMessage.Call(uintptr(u.editDetails), wmSetFont, mono, 1) // columns line up
 	u.btns = map[int]windows.HWND{}
@@ -350,9 +353,10 @@ func (u *UI) SetStatus(s string) { u.Set(func(u *UI) { u.status = s }) }
 func (u *UI) apply() {
 	u.mu.Lock()
 	gpu, status, pt, prog, busy, ready, details, game := u.gpuText, u.status, u.progText, u.prog, u.busy, u.ready, u.details, u.gameText
-	vodka := u.vodkaText
+	vodka, subs := u.vodkaText, u.vodkaSubs
 	u.mu.Unlock()
 	pSetWindowText.Call(uintptr(u.lblVodka), uintptr(unsafe.Pointer(u16(vodka))))
+	pSetWindowText.Call(uintptr(u.lblVodkaSubs), uintptr(unsafe.Pointer(u16(subs))))
 	pSetWindowText.Call(uintptr(u.lblGame), uintptr(unsafe.Pointer(u16(game))))
 	if details != u.shownDetails { // only on change, so scrolling the box is not reset
 		u.shownDetails = details

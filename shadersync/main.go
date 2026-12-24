@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.3"
+const version = "1.0.4"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -137,7 +137,16 @@ func (a *App) profile() []Source {
 	if !a.vodkaActive || a.vodka.CacheDir == "" {
 		return nil
 	}
-	return []Source{a.vodka.Source()}
+	return []Source{a.vodka.Source(bigSize(a.vodka.CacheDir) < VodkaBigLimit)}
+}
+
+// bigSize is the combined size of the cache's dstorage and images folders.
+func bigSize(cache string) int64 {
+	var n int64
+	for _, b := range VodkaBigSubs {
+		n += measure(filepath.Join(cache, b)).Size
+	}
+	return n
 }
 
 // loadConfig takes the newer of the file next to the exe and the bucket copy.
@@ -207,10 +216,18 @@ func (a *App) applyConfig() {
 	if p := env.Expand(c.GameFolder); p != "" {
 		dirs = append(dirs, p)
 	}
-	v := FindVodka(env, a.getenv, dirs)
-	if c.VodkaCacheBeside {
-		v.UseBeside()
+	if p := env.Expand(c.VodkaExe); p != "" {
+		dirs = append(dirs, filepath.Dir(p))
 	}
+	v := FindVodka(env, a.getenv, dirs)
+	if v.Version == "" && c.VodkaVersion != "" && !c.VodkaOff {
+		v.Version, v.VersionFrom = c.VodkaVersion, "the last PC (vodka.exe not found here yet)"
+	}
+	remembered := c.VodkaCache
+	if remembered == "" && c.VodkaCacheBeside { // 1.0.3 settings
+		remembered = `%VODKA%\cache`
+	}
+	v.UseRemembered(env, remembered)
 	active := !c.VodkaOff && (v.Exe != "" || c.VodkaSeen || strings.TrimSpace(a.getenv("LARP_CACHE_DIR")) != "")
 	exes := c.Exes()
 	if active && !containsFold(exes, "vodka.exe") {
@@ -223,8 +240,16 @@ func (a *App) applyConfig() {
 	if save {
 		a.cfg.VodkaSeen = true
 	}
-	if v.CacheHow == BesideHow && !a.cfg.VodkaCacheBeside {
-		a.cfg.VodkaCacheBeside = true
+	if p := env.Portable(v.Exe); v.Exe != "" && fileExists(v.Exe) && !strings.EqualFold(p, a.cfg.VodkaExe) {
+		a.cfg.VodkaExe = p
+		save = true
+	}
+	if v.Version != "" && v.VersionFrom != "" && !strings.HasPrefix(v.VersionFrom, "the last PC") && v.Version != a.cfg.VodkaVersion {
+		a.cfg.VodkaVersion = v.Version
+		save = true
+	}
+	if p := v.PortableCache(env); active && p != "" && v.CacheHow != RememberHow && !strings.HasSuffix(v.CacheHow, "not created yet") && !strings.EqualFold(p, a.cfg.VodkaCache) {
+		a.cfg.VodkaCache = p // so the next rental restores it to the same place
 		save = true
 	}
 	a.cfgMu.Unlock()
@@ -241,13 +266,15 @@ func (a *App) applyConfig() {
 	a.log.Logf("cache key %s, watching %v", key, GameExes())
 	var more []Source
 	if active {
-		more = append(more, v.Source())
-		a.log.Logf("Vodka profile on: exe %q, cache %s (%s), data %s (not backed up unless ticked)", v.Exe, v.CacheDir, v.CacheHow, v.DataDir)
+		more = append(more, v.Source(true))
+		a.log.Logf("Vodka profile on: exe %q, cache %s (%s), data %s (not backed up unless ticked), launcher settings %q", v.Exe, v.CacheDir, v.CacheHow, v.DataDir, v.LauncherConfig)
 	}
 	for _, s := range AllSources(env, c.Folders, more...) {
 		a.log.Logf("cache folder %-30s %s", s.Token, s.Dir)
 	}
-	a.ui.Set(func(u *UI) { u.gameText, u.vodkaText = game, vodkaLine(v, active, c.VodkaOff, "measuring...") })
+	a.ui.Set(func(u *UI) {
+		u.gameText, u.vodkaText, u.vodkaSubs = game, vodkaLine(v, active, c.VodkaOff, "measuring..."), ""
+	})
 	if active {
 		go a.measureVodka()
 	}
@@ -256,20 +283,56 @@ func (a *App) applyConfig() {
 	}
 }
 
-// measureVodka shows the Vodka cache's current size in the window.
+// measureVodka shows the Vodka cache's size and each subfolder's in the window.
 func (a *App) measureVodka() {
 	a.cfgMu.Lock()
 	v, active := a.vodka, a.vodkaActive
+	ticked := append([]string(nil), a.cfg.Folders...)
 	a.cfgMu.Unlock()
 	if !active {
 		return
 	}
-	size := "not created yet"
+	size, subsText := "not created yet", ""
 	if dirExists(v.CacheDir) {
 		m := measure(v.CacheDir)
 		size = fmt.Sprintf("%s, %d files", humanBytes(m.Size), m.Files)
+		subs := VodkaSubs(v.CacheDir)
+		subsText = subsLine(subs, BigFits(subs), func(name string) bool {
+			for _, f := range ticked {
+				if insideDir(filepath.Join(v.CacheDir, name), a.env().Expand(f)) {
+					return true
+				}
+			}
+			return false
+		})
+		a.log.Logf("Vodka cache %s: %s", v.CacheDir, subsText)
 	}
-	a.ui.Set(func(u *UI) { u.vodkaText = vodkaLine(v, true, false, size) })
+	a.ui.Set(func(u *UI) { u.vodkaText, u.vodkaSubs = vodkaLine(v, true, false, size), subsText })
+}
+
+// subsLine lists the cache's subfolders with their sizes and whether they
+// are backed up.
+func subsLine(subs []VodkaSub, bigFits bool, ticked func(string) bool) string {
+	var in, out []string
+	for _, s := range subs {
+		t := s.Name + " " + humanBytes(s.Size)
+		switch {
+		case !s.Big || bigFits:
+			in = append(in, t)
+		case ticked(s.Name):
+			in = append(in, t+" (ticked)")
+		default:
+			out = append(out, t)
+		}
+	}
+	if len(in)+len(out) == 0 {
+		return "Empty"
+	}
+	line := "Backed up: " + strings.Join(in, ", ")
+	if len(out) > 0 {
+		line += "  |  Not backed up (dstorage + images over 2 GB, tick in Find caches): " + strings.Join(out, ", ")
+	}
+	return line
 }
 
 // vodkaLine is the window's Vodka line, so the owner can check the cache path.
@@ -425,6 +488,18 @@ func (a *App) scan() {
 		m.Portable, m.Reason = env.Portable(v.DataDir), "vodka data"
 		rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
 		listed[strings.ToLower(m.Portable)] = true
+	}
+	if active && v.CacheDir != "" && bigSize(v.CacheDir) >= VodkaBigLimit { // too big to take by default: offered
+		for _, b := range VodkaBigSubs {
+			d := filepath.Join(v.CacheDir, b)
+			if !dirExists(d) {
+				continue
+			}
+			m := measure(d)
+			m.Portable, m.Reason = env.Portable(d), "vodka "+b+" (large)"
+			rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
+			listed[strings.ToLower(m.Portable)] = true
+		}
 	}
 	for _, cd := range cands {
 		if active && v.CacheDir != "" && insideDir(cd.Dir, v.CacheDir) {

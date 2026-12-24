@@ -30,6 +30,14 @@ type Config struct {
 	// VodkaCacheBeside remembers that the cache sat in a "cache" folder beside
 	// vodka.exe, so a fresh install elsewhere gets it restored there too.
 	VodkaCacheBeside bool `json:"vodkaCacheBeside,omitempty"`
+	// VodkaCache is the Vodka cache folder the last PC used, portable
+	// ("%APPDATA%\app.skuza.vodka\cache" or "%VODKA%\cache" beside vodka.exe).
+	VodkaCache string `json:"vodkaCache,omitempty"`
+	// VodkaExe and VodkaVersion are the vodka.exe found last time (portable) and
+	// its version, so a fresh rental where the launcher has not run yet still
+	// finds the exe, or at least uses the same cache key.
+	VodkaExe     string `json:"vodkaExe,omitempty"`
+	VodkaVersion string `json:"vodkaVersion,omitempty"`
 	// GamePath is the exe the owner picked, GameFolder the folder picked in "Find caches".
 	// Both are portable and used to find the Vodka version.
 	GamePath   string `json:"gamePath,omitempty"`
