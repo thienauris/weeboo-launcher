@@ -14,7 +14,7 @@ import (
 // Keep is how many backups stay in the bucket per cache key.
 const Keep = 3
 
-// GameRunningError refuses a restore or backup while GTA V runs. Its text is
+// GameRunningError refuses a restore or backup while the game runs. Its text is
 // shown in the window as is.
 type GameRunningError struct{ Exe, Text string }
 
@@ -36,6 +36,8 @@ type Engine struct {
 	GameRunning func() (string, bool)
 	// Report gets the per-folder summary of a backup, for the window.
 	Report func(string)
+	// Folders returns the ticked extra folders (portable paths); nil means none.
+	Folders func() []string
 
 	mu    sync.Mutex
 	state state
@@ -119,7 +121,7 @@ func (e *Engine) Restore() (string, error) {
 	defer e.mu.Unlock()
 	e.loadState()
 	if exe, running := e.GameRunning(); running {
-		return "", &GameRunningError{exe, "Close GTA V first, then Restore"}
+		return "", &GameRunningError{exe, "Close the game first, then Restore"}
 	}
 	versions, err := e.Versions()
 	if err != nil {
@@ -156,13 +158,13 @@ func (e *Engine) restoreOne(v Version) (string, error) {
 		return "", fmt.Errorf("downloaded archive is damaged, nothing was changed: %w", err)
 	}
 	e.Logf("verified %d files", n)
-	srcs := Sources(e.Env())
+	srcs := e.sources()
 	res, err := Extract(zipPath, targets(srcs), func(d, t int64) { e.progress("Unpacking", d, t) }, e.Logf)
 	if err != nil {
 		return "", err
 	}
 	e.state.Restored = v.Key
-	e.state.LastFP = Fingerprint(Scan(srcs, e.Logf))
+	e.state.LastFP = Fingerprint(scanAll(srcs, e.Logf))
 	e.saveState()
 	msg := fmt.Sprintf("Restored %d cache files (%s) from %s.", res.Restored, humanBytes(v.Size), stampText(v.Stamp))
 	if res.Skipped > 0 {
@@ -182,10 +184,10 @@ func (e *Engine) Backup(force bool) (string, error) {
 	defer e.mu.Unlock()
 	e.loadState()
 	if exe, running := e.GameRunning(); running {
-		return "", &GameRunningError{exe, "Close GTA V first, then Back up, so the driver finishes writing its cache"}
+		return "", &GameRunningError{exe, "Close the game first, then Back up, so the driver finishes writing its cache"}
 	}
-	srcs := Sources(e.Env())
-	files := Scan(srcs, e.Logf)
+	srcs := e.sources()
+	files := scanAll(srcs, e.Logf)
 	e.report(Summary(srcs, files, nil))
 	if len(files) == 0 {
 		return "No shader cache files found, nothing to back up.", nil
@@ -252,6 +254,29 @@ func (e *Engine) Backup(force bool) (string, error) {
 	}
 	e.Logf("%s", msg)
 	return msg, nil
+}
+
+func (e *Engine) sources() []Source {
+	var f []string
+	if e.Folders != nil {
+		f = e.Folders()
+	}
+	return AllSources(e.Env(), f)
+}
+
+// scanAll is Scan without the same file twice when ticked folders overlap.
+func scanAll(srcs []Source, logf func(string, ...any)) []FileRef {
+	files := Scan(srcs, logf)
+	files = dedupeFiles(files)
+	return files
+}
+
+// SetKey switches the cache key (a new game or Vodka version). It waits for a
+// running restore or backup to finish first.
+func (e *Engine) SetKey(key string) {
+	e.mu.Lock()
+	e.Key = key
+	e.mu.Unlock()
 }
 
 func (e *Engine) report(s string) {

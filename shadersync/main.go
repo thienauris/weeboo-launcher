@@ -1,22 +1,23 @@
-// ShaderSync saves and restores the GPU driver and GTA V shader caches of a
-// rented cloud gaming PC through the launcher's R2 bucket, so GTA V does not
-// compile its shaders again every session. Pure Go and Win32: it never starts
-// a shell.
+// ShaderSync saves and restores GPU driver and game shader caches of a rented
+// cloud gaming PC through the launcher's R2 bucket, so the game does not compile
+// its shaders again every session. Pure Go and Win32: it never starts a shell.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.1"
+const version = "1.0.2"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -26,10 +27,12 @@ func main() {
 		return
 	}
 	getEnv := RealEnv
-	testRoot := os.Getenv("SHADERSYNC_TEST_ROOT") // fake cache folders and a _test key, for trying the exe safely
+	testRoot := os.Getenv("SHADERSYNC_TEST_ROOT") // fake folders and _test keys, for trying the exe safely
 	if testRoot != "" {
 		getEnv = func() Env {
-			return Env{LocalAppData: filepath.Join(testRoot, "Local"), Documents: filepath.Join(testRoot, "Docs"), SteamLibs: []string{filepath.Join(testRoot, "Steam")}}
+			j := func(p string) string { return filepath.Join(testRoot, p) }
+			return Env{LocalAppData: j("Local"), Documents: j("Docs"), SteamLibs: []string{j("Steam")}, AppData: j("Roaming"),
+				LocalLow: j("LocalLow"), SavedGames: j("SavedGames"), ProgramData: j("ProgramData"), UserProfile: testRoot}
 		}
 	}
 	env := getEnv()
@@ -38,19 +41,26 @@ func main() {
 	log.Logf("ShaderSync %s starting", version)
 
 	ui := &UI{}
-	eng := &Engine{
-		Store:       R2{},
+	app := &App{ui: ui, log: log, env: getEnv, store: R2{}, cfgPath: ConfigPath(dataDir), cfgKey: ConfigKey}
+	if testRoot != "" {
+		app.keyPrefix = "_test-"
+		app.cfgKey = Prefix + "_test-config.json"
+		app.cfgPath = filepath.Join(testRoot, "ShaderSync.json")
+	}
+	app.eng = &Engine{
+		Store:       app.store,
 		Env:         getEnv,
 		StateDir:    dataDir,
 		TempDir:     os.TempDir(),
 		Logf:        log.Logf,
 		GameRunning: RunningGame,
+		Folders:     app.folders,
 	}
-	eng.Report = func(text string) {
+	app.eng.Report = func(text string) {
 		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
 		ui.Set(func(u *UI) { u.details = text })
 	}
-	eng.Progress = func(phase string, done, total int64) {
+	app.eng.Progress = func(phase string, done, total int64) {
 		ui.Set(func(u *UI) {
 			if total > 0 {
 				u.prog = int(done * 1000 / total)
@@ -66,37 +76,138 @@ func main() {
 		log.Logf("GPU detection failed: %v", err)
 		ui.gpuText, ui.status = "GPU: unknown", "Could not read the GPU driver from the registry, so the cache cannot be matched. "+err.Error()
 	} else {
-		eng.Key = CacheKey(gpu)
-		if testRoot != "" {
-			eng.Key = "_test-" + eng.Key
-		}
-		ui.ready = true
+		app.gpu, app.gpuOK = gpu, true
 		ui.gpuText = fmt.Sprintf("%s  |  driver %s", gpu.Name, gpu.Driver)
-		log.Logf("GPU %q driver %s (Windows %s), key %s", gpu.Name, gpu.Driver, gpu.WinVer, eng.Key)
+		ui.status = "Loading settings..."
+		log.Logf("GPU %q driver %s (Windows %s)", gpu.Name, gpu.Driver, gpu.WinVer)
 	}
-	for _, s := range Sources(env) {
-		log.Logf("cache folder %-30s %s", s.Token, s.Dir)
-	}
+	ui.gameText = "Game: " + strings.Join(GameExes(), ", ")
 
-	app := &App{ui: ui, eng: eng, log: log}
 	ui.OnCommand = app.command
+	ui.find.OnCommand = app.findCommand
 	_, gameRunning := RunningGame()
 	if err := ui.Create(!gameRunning); err != nil {
 		log.Logf("window: %v", err)
 		return
 	}
-	if ui.ready {
+	if app.gpuOK {
 		go app.startup()
 	}
 	ui.Run()
 	log.Logf("quit")
 }
 
-// App ties the engine to the window and the game watcher.
+// App ties the engine, the settings and the window together.
 type App struct {
-	ui  *UI
-	eng *Engine
-	log *Logger
+	ui        *UI
+	eng       *Engine
+	log       *Logger
+	env       func() Env
+	store     Store
+	gpu       GPU
+	gpuOK     bool
+	keyPrefix string // "_test-" in test mode
+
+	cfgMu   sync.Mutex
+	cfg     Config
+	cfgPath string
+	cfgKey  string
+	scanMu  sync.Mutex
+}
+
+func (a *App) config() Config {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	c := a.cfg
+	c.Folders = append([]string(nil), a.cfg.Folders...)
+	c.GameExes = append([]string(nil), a.cfg.GameExes...)
+	return c
+}
+
+func (a *App) folders() []string { return a.config().Folders }
+
+// loadConfig takes the newer of the file next to the exe and the bucket copy.
+func (a *App) loadConfig() {
+	local, lok := LoadConfigFile(a.cfgPath)
+	var remote Config
+	rok := false
+	if tmp, err := os.MkdirTemp("", "shadersync-cfg-"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		store := a.store
+		if r, ok := store.(R2); ok {
+			r.Ctx = ctx
+			store = r
+		}
+		p := filepath.Join(tmp, "config.json")
+		if err := store.Get(a.cfgKey, p, 0, nil); err == nil {
+			remote, rok = LoadConfigFile(p)
+		} else if err != ErrNotFound {
+			a.log.Logf("could not read the settings from the cloud: %v", err)
+		}
+		cancel()
+		os.RemoveAll(tmp)
+	}
+	c, ok := Newer(local, lok, remote, rok)
+	if ok {
+		a.log.Logf("settings: %d extra folders, game %v (local %v, cloud %v)", len(c.Folders), c.Exes(), lok, rok)
+	}
+	a.cfgMu.Lock()
+	a.cfg = c
+	a.cfgMu.Unlock()
+}
+
+// saveConfig writes the settings next to the exe and to the bucket.
+func (a *App) saveConfig() {
+	a.cfgMu.Lock()
+	a.cfg.UpdatedAt = nowStamp()
+	c := a.cfg
+	a.cfgMu.Unlock()
+	if err := SaveConfigFile(a.cfgPath, c); err != nil {
+		a.log.Logf("could not save %s: %v", a.cfgPath, err)
+	}
+	tmp, err := os.MkdirTemp("", "shadersync-cfg-")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(tmp)
+	p := filepath.Join(tmp, "config.json")
+	if SaveConfigFile(p, c) == nil {
+		if err := a.store.Put(a.cfgKey, p, nil); err != nil {
+			a.log.Logf("could not save the settings to the cloud: %v", err)
+			a.ui.SetStatus("Settings saved on this PC, but not to the cloud: " + err.Error())
+			return
+		}
+	}
+	a.log.Logf("settings saved (%s and the cloud)", a.cfgPath)
+}
+
+// applyConfig sets the watched game and the cache key from the settings.
+func (a *App) applyConfig() {
+	c := a.config()
+	SetGameExes(c.Exes())
+	env := a.env()
+	var dirs []string
+	if p := env.Expand(c.GamePath); p != "" {
+		dirs = append(dirs, filepath.Dir(p))
+	}
+	if p := env.Expand(c.GameFolder); p != "" {
+		dirs = append(dirs, p)
+	}
+	vodka, from := VodkaVersion(dirs...)
+	key := a.keyPrefix + CacheKeyVodka(a.gpu, vodka)
+	a.eng.SetKey(key)
+	game := "Game: " + strings.Join(GameExes(), ", ")
+	if vodka != "" {
+		game += "  |  Vodka " + vodka
+		a.log.Logf("Vodka %s (from %s)", vodka, from)
+	} else if len(dirs) > 0 {
+		game += "  |  Vodka version not found"
+	}
+	a.log.Logf("cache key %s, watching %v", key, GameExes())
+	for _, s := range AllSources(env, c.Folders) {
+		a.log.Logf("cache folder %-30s %s", s.Token, s.Dir)
+	}
+	a.ui.Set(func(u *UI) { u.gameText = game })
 }
 
 func (a *App) command(id int) {
@@ -109,6 +220,151 @@ func (a *App) command(id int) {
 		if err := windows.ShellExecute(windows.Handle(a.ui.hwnd), u16("open"), u16(a.log.Path), nil, nil, swShowNormal); err != nil {
 			a.ui.SetStatus("Could not open the log (" + err.Error() + "). It is at " + a.log.Path)
 		}
+	case idGame:
+		a.gameMenu()
+	case idFind:
+		a.ui.ShowFind()
+		go a.scan()
+	}
+}
+
+const (
+	idGamePick     = 301
+	idGameDefaults = 302
+	idGameRunning  = 400
+)
+
+// gameMenu lets the owner pick the game exe or a running program. Window thread.
+func (a *App) gameMenu() {
+	apps := RunningApps()
+	var running []MenuItem
+	for i, p := range apps {
+		if i >= 60 {
+			break
+		}
+		title := p.Title
+		if len(title) > 50 {
+			title = title[:50] + "..."
+		}
+		running = append(running, MenuItem{ID: idGameRunning + i, Text: p.Name + "  -  " + strings.ReplaceAll(title, "&", "&&")})
+	}
+	if len(running) == 0 {
+		running = []MenuItem{{ID: 1, Text: "(no programs with a window)", Disabled: true}}
+	}
+	cmd := a.ui.PopupMenu([]MenuItem{
+		{ID: idGamePick, Text: "Pick the game exe..."},
+		{Text: "Choose from running programs", Sub: running},
+		{},
+		{ID: idGameDefaults, Text: "Use the GTA V defaults"},
+	})
+	env := a.env()
+	switch {
+	case cmd == idGamePick:
+		p := a.ui.PickFile(a.ui.hwnd, "Pick the game exe (for example the Vodka or game launcher exe)")
+		if p != "" {
+			a.setGame(env.Portable(p), filepath.Base(p))
+		}
+	case cmd == idGameDefaults:
+		a.setGame("", "")
+	case cmd >= idGameRunning && cmd < idGameRunning+len(apps):
+		p := apps[cmd-idGameRunning]
+		path := p.Path
+		if path != "" {
+			path = env.Portable(path)
+		}
+		a.setGame(path, p.Name)
+	}
+}
+
+func (a *App) setGame(portablePath, exe string) {
+	a.cfgMu.Lock()
+	a.cfg.GamePath = portablePath
+	if exe == "" {
+		a.cfg.GameExes = nil
+	} else {
+		a.cfg.GameExes = []string{strings.ToLower(exe)}
+	}
+	a.cfgMu.Unlock()
+	go func() {
+		a.applyConfig()
+		a.saveConfig()
+		a.ui.SetStatus("Now watching " + strings.Join(GameExes(), ", ") + ". The cache is backed up after it exits.")
+	}()
+}
+
+// scan runs "Find caches" and fills its list.
+func (a *App) scan() {
+	if !a.scanMu.TryLock() {
+		return
+	}
+	defer a.scanMu.Unlock()
+	c := a.config()
+	env := a.env()
+	game := env.Expand(c.GameFolder)
+	a.ui.SetFind(nil, "Scanning for cache folders...", true)
+	start := time.Now()
+	cands := Discover(env, game, 3*time.Minute, func(n int) {
+		a.ui.SetFind(nil, fmt.Sprintf("Scanning for cache folders... %d folders looked at", n), true)
+	})
+	ticked := map[string]bool{}
+	for _, f := range c.Folders {
+		ticked[strings.ToLower(f)] = true
+	}
+	var rows []FindRow
+	listed := map[string]bool{}
+	for _, cd := range cands {
+		rows = append(rows, FindRow{Candidate: cd, Checked: ticked[strings.ToLower(cd.Portable)]})
+		listed[strings.ToLower(cd.Portable)] = true
+	}
+	for _, f := range c.Folders { // ticked earlier but not found now: keep them tickable
+		if !listed[strings.ToLower(f)] {
+			rows = append(rows, FindRow{Candidate: Candidate{Dir: env.Expand(f), Portable: f}, Checked: true})
+		}
+	}
+	where := "Scanned %LOCALAPPDATA%, %APPDATA%, LocalLow, Documents, Saved Games and ProgramData"
+	if game != "" {
+		where += " and " + game
+	}
+	status := fmt.Sprintf("%s in %.0f s: %d folders, newest first. Tick the ones that hold the game's or Vodka's shader cache, then Save. NVIDIA DXCache/GLCache, D3DSCache and Steam shadercache are always included.",
+		where, time.Since(start).Seconds(), len(rows))
+	a.log.Logf("find caches: %d candidates", len(rows))
+	a.ui.SetFind(rows, status, false)
+}
+
+func (a *App) findCommand(id int, rows []FindRow) {
+	switch id {
+	case idFindRescan:
+		go a.scan()
+	case idFindAdd:
+		p := a.ui.PickFolder(a.ui.find.hwnd, "Pick the Vodka or game folder. It is scanned too, and the Vodka version is read from it.")
+		if p == "" {
+			return
+		}
+		a.cfgMu.Lock()
+		a.cfg.GameFolder = a.env().Portable(p)
+		a.cfgMu.Unlock()
+		go func() {
+			a.applyConfig()
+			a.saveConfig()
+			a.scan()
+		}()
+	case idFindSave:
+		var picked []string
+		for _, r := range rows {
+			if r.Checked {
+				picked = append(picked, r.Portable)
+			}
+		}
+		a.cfgMu.Lock()
+		a.cfg.Folders = picked
+		a.cfgMu.Unlock()
+		go func() {
+			a.saveConfig()
+			a.applyConfig()
+			msg := fmt.Sprintf("Saved %d extra cache folders. They are restored and backed up from now on, on this PC and the next rental.", len(picked))
+			a.ui.SetStatus(msg)
+			a.ui.SetFind(nil, msg, false)
+		}()
 	}
 }
 
@@ -120,7 +376,7 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 		u.busy, u.prog, u.progText = false, 0, ""
 		var gr *GameRunningError
 		if errors.As(err, &gr) {
-			u.status = err.Error() // "Close GTA V first, then Restore (...)"
+			u.status = err.Error() // "Close the game first, then Restore (...)"
 		} else if err != nil {
 			u.status = what + " failed: " + err.Error()
 		} else {
@@ -138,10 +394,14 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 	return msg, err
 }
 
-// startup restores the cache, then watches GTA V and backs up after it exits.
+// startup loads the settings, restores the cache, then watches the game and
+// backs up after it exits.
 func (a *App) startup() {
+	a.loadConfig()
+	a.applyConfig()
+	a.ui.Set(func(u *UI) { u.ready = true })
 	if exe, running := RunningGame(); running {
-		a.ui.SetStatus("Close GTA V first, then Restore. " + exe + " was already running, so the cache was not restored. It will be backed up after the game exits.")
+		a.ui.SetStatus("Close the game first, then Restore. " + exe + " was already running, so the cache was not restored. It will be backed up after the game exits.")
 		a.log.Logf("%s already running at start: restore skipped", exe)
 	} else {
 		a.run("Restore", a.eng.Restore, true)
@@ -150,24 +410,24 @@ func (a *App) startup() {
 }
 
 func (a *App) watch() {
-	seen := false
+	seen := ""
 	for {
 		time.Sleep(3 * time.Second)
 		exe, running := RunningGame()
 		switch {
-		case running && !seen:
-			seen = true
+		case running && seen == "":
+			seen = exe
 			a.log.Logf("%s started", exe)
 			a.ui.SetStatus(exe + " is running. The shader cache will be backed up after the game exits.")
-		case !running && seen:
+		case !running && seen != "":
 			// the driver flushes its cache on exit; give it a moment, and make sure the
-			// game did not just hand over from PlayGTAV.exe to GTA5.exe
+			// game did not just hand over from a launcher to the game exe
 			time.Sleep(20 * time.Second)
 			if _, again := RunningGame(); again {
 				continue
 			}
-			seen = false
-			a.log.Logf("GTA V exited, backing up")
+			a.log.Logf("%s exited, backing up", seen)
+			seen = ""
 			a.run("Backup", func() (string, error) { return a.eng.Backup(false) }, true)
 		}
 	}

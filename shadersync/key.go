@@ -31,7 +31,16 @@ func Sanitize(s string) string {
 // valid for the exact GPU and driver that wrote it.
 func CacheKey(g GPU) string { return Sanitize(g.Name) + "/" + Sanitize(g.Driver) }
 
-// ObjectKey names one backup: shadersync/<gpu>/<driver>/<UTC stamp>-<fingerprint>.zip
+// CacheKeyVodka adds the Vodka version, "<gpu>/<driver>/vodka-<version>", so a
+// Vodka upgrade never restores a cache an older Vodka wrote. No version: CacheKey.
+func CacheKeyVodka(g GPU, vodka string) string {
+	if vodka == "" {
+		return CacheKey(g)
+	}
+	return CacheKey(g) + "/vodka-" + Sanitize(vodka)
+}
+
+// ObjectKey names one backup: shadersync/<gpu>/<driver>[/vodka-<v>]/<UTC stamp>-<fingerprint>.zip
 func ObjectKey(cacheKey string, t time.Time, fp string) string {
 	return Prefix + cacheKey + "/" + t.UTC().Format("20060102T150405Z") + "-" + fp + ".zip"
 }
@@ -56,7 +65,7 @@ func ParseObjectKey(key string) (cacheKey, stamp, fp string, ok bool) {
 		return "", "", "", false
 	}
 	cacheKey, name := rest[:i], rest[i+1:]
-	if strings.Count(cacheKey, "/") != 1 {
+	if n := strings.Count(cacheKey, "/"); n != 1 && n != 2 {
 		return "", "", "", false
 	}
 	stamp, fp, found := strings.Cut(name, "-")

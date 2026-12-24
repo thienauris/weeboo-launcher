@@ -26,6 +26,12 @@ type Env struct {
 	LocalAppData string
 	Documents    string
 	SteamLibs    []string // library roots, the Steam install first
+	// Roots that "Find caches" scans and that ticked folders are stored relative to.
+	AppData     string
+	LocalLow    string
+	SavedGames  string
+	ProgramData string
+	UserProfile string
 }
 
 // Steam app ids: GTA V Legacy and GTA V Enhanced.
@@ -162,8 +168,20 @@ func RealEnv() Env {
 	if p, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0); err == nil {
 		e.LocalAppData = p
 	}
-	if p, err := windows.KnownFolderPath(windows.FOLDERID_Documents, 0); err == nil {
-		e.Documents = p
+	for _, f := range []struct {
+		id  *windows.KNOWNFOLDERID
+		dst *string
+	}{
+		{windows.FOLDERID_Documents, &e.Documents},
+		{windows.FOLDERID_RoamingAppData, &e.AppData},
+		{windows.FOLDERID_LocalAppDataLow, &e.LocalLow},
+		{windows.FOLDERID_SavedGames, &e.SavedGames},
+		{windows.FOLDERID_ProgramData, &e.ProgramData},
+		{windows.FOLDERID_Profile, &e.UserProfile},
+	} {
+		if p, err := windows.KnownFolderPath(f.id, 0); err == nil {
+			*f.dst = p
+		}
 	}
 	return e
 }

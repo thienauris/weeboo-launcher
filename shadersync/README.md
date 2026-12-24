@@ -1,33 +1,34 @@
 # ShaderSync
 
-A small Windows exe that saves and restores the GPU driver and GTA V shader caches on a rented cloud gaming PC. Those machines are wiped after every session, so without it GTA V compiles its shaders every time you play.
+A small Windows exe that saves and restores GPU driver and game shader caches on a rented cloud gaming PC. Those machines are wiped after every session, so without it the game compiles its shaders every time you play. It started with GTA V and now works with any game, including GTA VI through the Vodka compatibility layer.
 
 It is pure Go and Win32. It never starts `powershell.exe`, `cmd.exe` or any script. It has no installer and runs without admin rights.
 
 ## Use it
 
-1. Download `ShaderSync.exe` in the browser and double-click it **before** you start GTA V.
-2. It reads the GPU and driver, then restores the newest matching cache from the cloud. The window shows progress. If the cloud has no cache for this GPU and driver yet, it says so and carries on.
-3. Play. When GTA V exits, ShaderSync waits 20 seconds and then uploads the cache, but only if it changed. It only shows tray notifications, never a window over the game. Closing the window (X) keeps it running in the tray. Use **Quit** to stop it.
+1. Download `ShaderSync.exe` in the browser and double-click it **before** you start the game. It restores the newest matching cache from the cloud, showing progress. If there is none yet, it says so and carries on.
+2. First time only: press **Game...** and pick the game exe (or choose it from the running programs), then press **Find caches...**. There, use **Add game folder...** to pick the Vodka or game folder, tick the folders that hold the game's shader cache, and press **Save ticked folders**. The choice is saved next to the exe and in the cloud, so the next rental already knows it.
+3. Play. When the game exits, ShaderSync waits 20 seconds and then uploads the cache, but only if it changed. It only shows tray notifications, never a window over the game. Closing the window (X) keeps it in the tray. Use **Quit** to stop it.
 
 If the summary lists locked files you care about, close the programs holding them, or right-click `ShaderSync.exe` and choose **Run as administrator**.
 
-Buttons: **Restore now**, **Back up now** (uploads even if this session did not restore first), **Open log**, **Quit**. The same actions are in the tray icon's right-click menu.
+Buttons: **Restore now**, **Back up now** (uploads even if this session did not restore first), **Find caches...**, **Game...**, **Open log**, **Quit**. Restore, Back up and Open log are also in the tray icon's right-click menu.
 
-Log: `%LOCALAPPDATA%\ShaderSync\shadersync.log`.
+Log: `%LOCALAPPDATA%\ShaderSync\shadersync.log`. Settings: `ShaderSync.json` next to the exe (or in `%LOCALAPPDATA%\ShaderSync` if that folder is read-only) and `shadersync/config.json` in the bucket. The newer of the two wins.
 
 ## How it works
 
-- **Cache key.** The key is `<gpu-name>/<driver-version>`, for example `NVIDIA-GeForce-RTX-5060/581.57`. Both come from the display adapter class in the registry (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`: `DriverDesc`, `DriverVersion`). The NVIDIA version is the last five digits of the Windows driver version (32.0.15.8157 becomes 581.57). A driver cache only works with the exact GPU and driver that wrote it, so each key has its own backups.
-- **Storage.** Backups use the launcher's R2 bucket (`weeboo-cloud-saves`, same keys as `src/main/r2.js`) under `shadersync/<gpu>/<driver>/<UTC time>-<fingerprint>.zip`. The newest 3 are kept for each key.
+- **Cache key.** The key is `<gpu-name>/<driver-version>`, for example `NVIDIA-GeForce-RTX-5060/581.57`. When a Vodka version can be read, it becomes `<gpu-name>/<driver-version>/vodka-<version>`, so a Vodka upgrade never restores a cache an older Vodka wrote. ShaderSync reads the version of any exe whose name contains "vodka", in the picked game exe's folder or the picked game folder (and one folder below). It uses the exe's file version, else a `vodka.version`, `VERSION`, `version.txt`, `version.json` or `vodka.json` file next to it. If neither exists, it falls back to `<gpu>/<driver>`. Both come from the display adapter class in the registry (`HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-...}`: `DriverDesc`, `DriverVersion`). The NVIDIA version is the last five digits of the Windows driver version (32.0.15.8157 becomes 581.57). A driver cache only works with the exact GPU and driver that wrote it, so each key has its own backups.
+- **Storage.** Backups use the launcher's R2 bucket (`weeboo-cloud-saves`, same keys as `src/main/r2.js`) under `shadersync/<key>/<UTC time>-<fingerprint>.zip`. The newest 3 are kept for each key.
 - **Only changed caches are uploaded.** The fingerprint is a hash of every file's path, size and modified time. ShaderSync skips the upload when the fingerprint matches the last restore or backup, or the newest cloud copy.
 - **A bad session cannot replace a good cache.** If the cloud has a cache for this key and this session did not restore it (for example because there was no network), the automatic backup after the game is skipped. **Back up now** overrides this.
 - **Restore never deletes anything.** The archive is downloaded and every CRC is verified before any file is touched. Each file is written to a temporary name and then swapped in. Cache files that are not in the archive stay. If the newest archive is damaged, the next older one is tried.
 - **Locked files.** Cache files are opened with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, so files the driver, a browser or Steam keep open are still copied. A sharing violation is retried 4 times. After that, ShaderSync tries once more with `FILE_FLAG_BACKUP_SEMANTICS` and `SeBackupPrivilege`, which also reads files held with no sharing at all, but only when ShaderSync runs as administrator. Only a file that fails all of that is skipped. On restore, a file another program has open is left as it is.
 - **Backup summary.** After each backup, the window lists every cache folder with its file count and size, and names each skipped file, so you can screenshot it. The same summary goes into the log.
-- **GTA V running.** **Restore now** refuses with "Close GTA V first, then Restore" while GTA V is running.
+- **Game running.** **Restore now** refuses with "Close the game first, then Restore" while the watched game runs.
 - **Network.** Uploads above 64 MB use multipart: each part is retried, and a failed upload is aborted, so the bucket never holds half an object. Downloads resume with HTTP Range. With no network, the error is shown and the app keeps running.
-- **Game detection.** ShaderSync checks the process list every 3 seconds for `GTA5.exe`, `GTA5_BE.exe`, `GTA5_Enhanced.exe`, `GTA5_Enhanced_BE.exe` and `PlayGTAV.exe`. If GTA V is already running when ShaderSync starts, it does not restore (the driver has those files open) and starts in the tray only.
+- **Game detection.** ShaderSync checks the process list every 3 seconds for the exe picked with **Game...**. Until one is picked, it watches the GTA V defaults: `GTA5.exe`, `GTA5_BE.exe`, `GTA5_Enhanced.exe`, `GTA5_Enhanced_BE.exe` and `PlayGTAV.exe`. If the game is already running when ShaderSync starts, it does not restore (the driver has those files open) and starts in the tray only.
+- **Find caches.** Scans `%LOCALAPPDATA%`, `%APPDATA%`, `%LOCALAPPDATA%Low`, Documents, Saved Games, `%PROGRAMDATA%` and the picked game folder, 8 levels deep. A folder whose name contains cache, shader, pipeline, pso, vkcache or dxvk is listed as one entry. So is a folder holding `.cache`, `.pipeline`, `.vkpc`, `.dxvk-cache`, `.nvph`, `.toc`, `.foz` or `.pso` files (`.bin` only counts inside the game folder). Results are sorted newest first, with size and file count. Left out: the built-in folders below, empty folders, Temp, and browser, webview, Chromium-app, Windows and developer-tool caches. Ticked folders are stored relative to `%LOCALAPPDATA%` and the other known folders, so they point to the right place on a rental with another user name. Everything inside a ticked folder is backed up.
 
 ## Folders it covers
 

@@ -89,7 +89,7 @@ func TestCacheKey(t *testing.T) {
 	if !ok || ck != "NVIDIA-GeForce-RTX-5060/581.57" || stamp != "20261224T100000Z" || fp != "abc123def456" {
 		t.Fatal(ck, stamp, fp, ok)
 	}
-	for _, bad := range []string{"shadersync/ShaderSync.exe", "shadersync/a/b/c/20261224T100000Z-x.zip", "shadersync/a/b/notastamp-x.zip", "users/1/x.zip"} {
+	for _, bad := range []string{"shadersync/ShaderSync.exe", "shadersync/a/b/c/d/20261224T100000Z-x.zip", "shadersync/a/b/notastamp-x.zip", "users/1/x.zip"} {
 		if _, _, _, ok := ParseObjectKey(bad); ok {
 			t.Errorf("%q parsed", bad)
 		}
@@ -428,7 +428,7 @@ func TestEngineRoundTrip(t *testing.T) {
 
 	// a game that is running blocks both
 	eb.GameRunning = func() (string, bool) { return "GTA5_Enhanced.exe", true }
-	if _, err := eb.Restore(); err == nil || !strings.HasPrefix(err.Error(), "Close GTA V first, then Restore") {
+	if _, err := eb.Restore(); err == nil || !strings.HasPrefix(err.Error(), "Close the game first, then Restore") {
 		t.Fatal("restore while the game runs:", err)
 	}
 	if _, err := eb.Backup(true); err == nil {
