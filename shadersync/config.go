@@ -41,6 +41,9 @@ type Config struct {
 	// VodkaBuild is the VODKA-BUILD-ID of that vodka.exe: the remembered version
 	// is only used for the same build.
 	VodkaBuild string `json:"vodkaBuild,omitempty"`
+	// VodkaGameDir is the game's folder from the launcher settings (portable):
+	// any process running from it counts as the game.
+	VodkaGameDir string `json:"vodkaGameDir,omitempty"`
 	// GamePath is the exe the owner picked, GameFolder the folder picked in "Find caches".
 	// Both are portable and used to find the Vodka version.
 	GamePath   string `json:"gamePath,omitempty"`

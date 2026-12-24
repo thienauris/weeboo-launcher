@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -59,17 +60,85 @@ func IsGameExe(name string) bool {
 
 // RunningGame returns the name of a running watched process, if any.
 func RunningGame() (string, bool) {
-	for _, p := range processes() {
-		if IsGameExe(p.name) {
-			return p.name, true
-		}
-	}
-	return "", false
+	var t GameTracker
+	return t.Scan(processes(), nil, processPath)
 }
 
 type proc struct {
-	pid  uint32
-	name string
+	pid, ppid uint32
+	name      string
+}
+
+// GameTracker finds the game's processes: a watched exe, every process one
+// of them started (directly or further down, kept after its parent exits),
+// and every process whose exe lies under one of the game folders. Vodka's
+// launcher restarts itself and starts vodka.exe for short jobs, and the game
+// may run as a child, so the exe name alone is not enough.
+type GameTracker struct {
+	mu   sync.Mutex
+	pids map[uint32]string // the game's processes seen last time
+}
+
+// Scan updates the tracker from a process list and returns one game process
+// name. pathOf gives a process's exe path; it is asked only when dirs are given.
+func (t *GameTracker) Scan(ps []proc, dirs []string, pathOf func(uint32) string) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	set := map[uint32]string{}
+	first := ""
+	add := func(p proc) {
+		if _, ok := set[p.pid]; !ok {
+			set[p.pid] = p.name
+			if first == "" {
+				first = p.name
+			}
+		}
+	}
+	for _, p := range ps {
+		if IsGameExe(p.name) {
+			add(p)
+		}
+	}
+	for _, p := range ps { // still alive from last time (same pid and name)
+		if n, ok := t.pids[p.pid]; ok && strings.EqualFold(n, p.name) {
+			add(p)
+		}
+	}
+	var clean []string
+	for _, d := range dirs {
+		if d = strings.TrimSpace(d); d != "" {
+			clean = append(clean, filepath.Clean(d))
+		}
+	}
+	if len(clean) > 0 {
+		for _, p := range ps {
+			if _, ok := set[p.pid]; ok || p.pid <= 4 {
+				continue
+			}
+			if path := pathOf(p.pid); path != "" {
+				for _, d := range clean {
+					if insideDir(path, d) {
+						add(p)
+						break
+					}
+				}
+			}
+		}
+	}
+	for grew := true; grew; { // children, grandchildren...
+		grew = false
+		for _, p := range ps {
+			if _, in := set[p.pid]; in || p.pid == p.ppid {
+				continue
+			}
+			if _, parent := set[p.ppid]; parent {
+				add(p)
+				grew = true
+			}
+		}
+	}
+	t.pids = set
+	return first, first != ""
 }
 
 func processes() []proc {
@@ -82,7 +151,7 @@ func processes() []proc {
 	var pe windows.ProcessEntry32
 	pe.Size = uint32(unsafe.Sizeof(pe))
 	for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
-		out = append(out, proc{pe.ProcessID, windows.UTF16ToString(pe.ExeFile[:])})
+		out = append(out, proc{pe.ProcessID, pe.ParentProcessID, windows.UTF16ToString(pe.ExeFile[:])})
 	}
 	return out
 }
@@ -171,3 +240,59 @@ func windowsCallback(fn func(uintptr)) uintptr {
 }
 
 var newCallback = syscall.NewCallback
+
+// Session turns game-running samples into game sessions. A session ends once
+// every game process has been gone for Quiet. One shorter than MinPlay (a
+// probe or a restart of Vodka's launcher) is not a game session.
+type Session struct {
+	Quiet, MinPlay time.Duration
+	active         bool
+	closing        bool
+	name           string
+	start, last    time.Time
+}
+
+// SessionEvent is what a sample changed.
+type SessionEvent int
+
+const (
+	SessionNone    SessionEvent = iota
+	SessionStarted              // a game process appeared
+	SessionClosing              // all game processes just went away; waiting Quiet
+	SessionEnded                // gone for Quiet after a real session: back up now
+	SessionShort                // gone for Quiet, but it ran less than MinPlay
+)
+
+// Tick takes one sample.
+func (s *Session) Tick(running bool, name string, now time.Time) SessionEvent {
+	switch {
+	case running && !s.active:
+		s.active, s.closing, s.name, s.start, s.last = true, false, name, now, now
+		return SessionStarted
+	case running:
+		s.last, s.closing = now, false
+		return SessionNone
+	case !s.active:
+		return SessionNone
+	case now.Sub(s.last) < s.Quiet:
+		if !s.closing {
+			s.closing = true
+			return SessionClosing
+		}
+		return SessionNone
+	}
+	s.active, s.closing = false, false
+	if s.last.Sub(s.start) < s.MinPlay {
+		return SessionShort
+	}
+	return SessionEnded
+}
+
+// Name is the game process the session started with.
+func (s *Session) Name() string { return s.name }
+
+// Played is how long the game ran (first to last sample seen running).
+func (s *Session) Played() time.Duration { return s.last.Sub(s.start) }
+
+// LastSeen is when a game process was last seen.
+func (s *Session) LastSeen() time.Time { return s.last }

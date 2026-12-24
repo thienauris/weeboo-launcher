@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,7 @@ type state struct {
 	Key       string `json:"key"`
 	LastFP    string `json:"lastFingerprint"` // local cache right after the last restore or backup
 	Restored  string `json:"restored"`        // object key restored or uploaded this session
+	LastWhat  string `json:"lastWhat"`        // "restore" or "the last backup", for messages
 	UpdatedAt string `json:"updatedAt"`
 }
 
@@ -120,6 +122,28 @@ func (e *Engine) progress(phase string, done, total int64) {
 
 // Versions lists this key's backups, newest first.
 func (e *Engine) Versions() ([]Version, error) { return e.versionsOf(e.Key) }
+
+// familyVersions lists the backups of the fallback key and of every other key
+// below it (gpu/driver and gpu/driver/vodka-*), except this key, newest first.
+func (e *Engine) familyVersions() ([]Version, error) {
+	objs, err := e.Store.List(Prefix + e.Fallback + "/")
+	if err != nil {
+		return nil, err
+	}
+	var v []Version
+	for _, o := range objs {
+		if k, stamp, fp, ok := ParseObjectKey(o.Key); ok && e.inFamily(k) {
+			v = append(v, Version{Key: o.Key, Stamp: stamp, FP: fp, Size: o.Size})
+		}
+	}
+	SortVersions(v)
+	return v, nil
+}
+
+// inFamily reports whether cache key k is the fallback key or below it, and not this key.
+func (e *Engine) inFamily(k string) bool {
+	return e.Fallback != "" && k != e.Key && (k == e.Fallback || strings.HasPrefix(k, e.Fallback+"/"))
+}
 
 func (e *Engine) versionsOf(key string) ([]Version, error) {
 	objs, err := e.Store.List(Prefix + key + "/")
@@ -169,13 +193,15 @@ func (e *Engine) Restore() (string, error) {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
 	}
 	if len(versions) == 0 && e.Fallback != "" {
-		// a backup made before the Vodka version could be read: same GPU and
-		// driver, so the driver cache matches; Vodka checks its own entries
-		if versions, err = e.versionsOf(e.Fallback); err != nil {
+		// a backup of the same GPU and driver under another key: made before the
+		// Vodka version could be read, or by another Vodka version. The driver
+		// cache matches; Vodka checks its own entries.
+		if versions, err = e.familyVersions(); err != nil {
 			return "", fmt.Errorf("cannot reach the cloud: %w", err)
 		}
 		if len(versions) > 0 {
-			e.Logf("no backup for %s yet, using the one for %s", e.Key, e.Fallback)
+			from, _, _, _ := ParseObjectKey(versions[0].Key)
+			e.Logf("key migration: no backup for %s yet, restoring the one for %s. The next backup is stored under the new key and replaces it (expected once).", e.Key, from)
 		}
 	}
 	if len(versions) == 0 {
@@ -214,9 +240,12 @@ func (e *Engine) restoreOne(v Version) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	after := scanAll(srcs, e.Logf)
 	e.state.Restored = v.Key
-	e.state.LastFP = Fingerprint(scanAll(srcs, e.Logf))
+	e.state.LastFP = Fingerprint(after)
+	e.state.LastWhat = "restore"
 	e.saveState()
+	e.saveManifest(after)
 	msg := fmt.Sprintf("Restored %d cache files (%s) from %s.", res.Restored, humanBytes(v.Size), stampText(v.Stamp))
 	if res.Skipped > 0 {
 		msg += fmt.Sprintf(" %d skipped (see log).", res.Skipped)
@@ -244,16 +273,27 @@ func (e *Engine) Backup(force bool) (string, error) {
 		return "No shader cache files found, nothing to back up.", nil
 	}
 	fp := Fingerprint(files)
-	if fp == e.state.LastFP {
-		return "Shader cache unchanged since the last restore or backup, nothing uploaded.", nil
+	since := "the last restore or backup"
+	if e.state.LastWhat != "" {
+		since = e.state.LastWhat
+	}
+	if m := e.loadManifest(); m != nil {
+		d := m.Diff(files)
+		if d.Empty() {
+			return "Cache unchanged since " + since + ", nothing to upload.", nil
+		}
+		e.Logf("changed since %s: %s", since, d.Text(20))
+	} else if fp == e.state.LastFP {
+		return "Cache unchanged since " + since + ", nothing to upload.", nil
 	}
 	versions, err := e.Versions()
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
 	}
 	if len(versions) > 0 && versions[0].FP == fp {
-		e.state.LastFP, e.state.Restored = fp, versions[0].Key
+		e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, versions[0].Key, "the last backup"
 		e.saveState()
+		e.saveManifest(files)
 		return "The cloud already has this exact cache, nothing uploaded.", nil
 	}
 	if !force && len(versions) > 0 && e.state.Restored == "" {
@@ -281,14 +321,22 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if exe, running := e.GameRunning(); running { // packing can take minutes
+		return "", &GameRunningError{exe, GameStartedText}
+	}
 	key := ObjectKey(e.Key, time.Now(), fp)
 	e.Logf("uploading %s (%s)", key, humanBytes(st.Size()))
-	if err := e.Store.Put(key, zipPath, func(d, t int64) { e.progress("Uploading", d, t) }); err != nil {
+	if exe, err := e.upload(key, zipPath); exe != "" {
+		e.Logf("upload stopped: %s started", exe)
+		return "", &GameRunningError{exe, GameStartedText}
+	} else if err != nil {
 		return "", fmt.Errorf("upload failed, the cloud copy was not changed: %w", err)
 	}
 	restoredFrom := e.state.Restored
-	e.state.LastFP, e.state.Restored = fp, key
+	// the whole scan, so a file that stays locked does not count as new next time
+	e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, key, "the last backup"
 	e.saveState()
+	e.saveManifest(files)
 
 	// Only once the new archive is in the bucket at full size are older ones
 	// deleted, keeping the newest Keep (the one just uploaded included).
@@ -307,11 +355,11 @@ func (e *Engine) Backup(force bool) (string, error) {
 		}
 	}
 	// the fallback backup this session restored from is now part of the new one
-	if k, _, _, ok := ParseObjectKey(restoredFrom); ok && e.Fallback != "" && k == e.Fallback && e.checkUploaded(key, st.Size()) == nil {
+	if k, _, _, ok := ParseObjectKey(restoredFrom); ok && e.inFamily(k) && e.checkUploaded(key, st.Size()) == nil {
 		if err := e.Store.Del(restoredFrom); err != nil {
 			e.Logf("could not delete old backup %s: %v", restoredFrom, err)
 		} else {
-			e.Logf("deleted old backup %s (replaced by %s)", restoredFrom, key)
+			e.Logf("key migration done: deleted %s, now stored as %s", restoredFrom, key)
 		}
 	}
 	e.abortStale()
@@ -321,6 +369,54 @@ func (e *Engine) Backup(force bool) (string, error) {
 	}
 	e.Logf("%s", msg)
 	return msg, nil
+}
+
+// GameStartedText explains a backup stopped because the game started.
+const GameStartedText = "The game started, so the backup was stopped to keep the connection free for play. It runs again after the game exits"
+
+// CtxPutter is a Store whose upload can be stopped.
+type CtxPutter interface {
+	PutCtx(ctx context.Context, key, file string, progress func(done, total int64)) error
+}
+
+// GamePoll is how often an upload checks whether the game started.
+var GamePoll = 5 * time.Second
+
+// upload puts file at key, and stops when the game starts (returning its exe).
+func (e *Engine) upload(key, file string) (string, error) {
+	progress := func(d, t int64) { e.progress("Uploading", d, t) }
+	cp, ok := e.Store.(CtxPutter)
+	if !ok {
+		return "", e.Store.Put(key, file, progress)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	started := ""
+	done := make(chan struct{})
+	go func() {
+		t := time.NewTicker(GamePoll)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				if exe, running := e.GameRunning(); running {
+					mu.Lock()
+					started = exe
+					mu.Unlock()
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	err := cp.PutCtx(ctx, key, file, progress)
+	close(done)
+	mu.Lock()
+	defer mu.Unlock()
+	return started, err
 }
 
 // checkUploaded confirms key is listed in the bucket with the size uploaded.

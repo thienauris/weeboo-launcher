@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.5"
+const version = "1.0.6"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -53,7 +53,7 @@ func main() {
 		StateDir:    dataDir,
 		TempDir:     os.TempDir(),
 		Logf:        log.Logf,
-		GameRunning: RunningGame,
+		GameRunning: app.gameRunning,
 		Folders:     app.folders,
 		Profile:     app.profile,
 	}
@@ -117,6 +117,16 @@ type App struct {
 	cfgPath     string
 	cfgKey      string
 	scanMu      sync.Mutex
+	games       GameTracker
+	gameDirs    []string // folders whose processes count as the game
+}
+
+// gameRunning reports a running game process (see GameTracker).
+func (a *App) gameRunning() (string, bool) {
+	a.cfgMu.Lock()
+	dirs := append([]string(nil), a.gameDirs...)
+	a.cfgMu.Unlock()
+	return a.games.Scan(processes(), dirs, processPath)
 }
 
 func (a *App) config() Config {
@@ -244,6 +254,16 @@ func (a *App) applyConfig() {
 	save := v.Exe != "" && !a.cfg.VodkaSeen
 	if save {
 		a.cfg.VodkaSeen = true
+	}
+	a.gameDirs = nil
+	if v.GameDir != "" {
+		if p := env.Portable(v.GameDir); !strings.EqualFold(p, a.cfg.VodkaGameDir) {
+			a.cfg.VodkaGameDir = p
+			save = true
+		}
+	}
+	if g := env.Expand(a.cfg.VodkaGameDir); active && g != "" {
+		a.gameDirs = append(a.gameDirs, g)
 	}
 	if p := env.Portable(v.Exe); v.Exe != "" && fileExists(v.Exe) && !strings.EqualFold(p, a.cfg.VodkaExe) {
 		a.cfg.VodkaExe = p
@@ -391,7 +411,7 @@ func (a *App) command(id int) {
 	case idRestore:
 		go a.run("Restore", a.eng.Restore, true)
 	case idBackup:
-		go a.run("Backup", func() (string, error) { return a.eng.Backup(true) }, true)
+		go a.backup("Back up now pressed", true)
 	case idLog:
 		if err := windows.ShellExecute(windows.Handle(a.ui.hwnd), u16("open"), u16(a.log.Path), nil, nil, swShowNormal); err != nil {
 			a.ui.SetStatus("Could not open the log (" + err.Error() + "). It is at " + a.log.Path)
@@ -600,7 +620,12 @@ func (a *App) findCommand(id int, rows []FindRow) {
 
 // run does one restore or backup, showing progress and the result.
 func (a *App) run(what string, fn func() (string, error), notify bool) (string, error) {
-	msg, err := a.runJob(what, fn)
+	return a.runWhy(what, "", fn, notify)
+}
+
+// runWhy is run with the reason the job started (shown in the window), "" for none.
+func (a *App) runWhy(what, why string, fn func() (string, error), notify bool) (string, error) {
+	msg, err := a.runJob(what, why, fn)
 	if busy := (*BusyError)(nil); errors.As(err, &busy) {
 		// another job holds the engine: say so, leave its progress alone
 		a.log.Logf("%s pressed while %s", what, busy.Error())
@@ -619,11 +644,15 @@ func (a *App) run(what string, fn func() (string, error), notify bool) (string, 
 }
 
 // runJob runs fn with the progress bar and shows its result.
-func (a *App) runJob(what string, fn func() (string, error)) (string, error) {
+func (a *App) runJob(what, why string, fn func() (string, error)) (string, error) {
+	label := what + " in progress..."
+	if why != "" {
+		label = what + " in progress (" + why + ")..."
+	}
 	if a.eng.Busy() { // do not touch the running job's progress
 		return fn()
 	}
-	a.ui.Set(func(u *UI) { u.busy, u.status, u.prog, u.progText = true, what+" in progress...", 0, "" })
+	a.ui.Set(func(u *UI) { u.busy, u.status, u.prog, u.progText = true, label, 0, "" })
 	msg, err := fn()
 	if errors.Is(err, ErrBusy) {
 		return msg, err
@@ -639,6 +668,9 @@ func (a *App) runJob(what string, fn func() (string, error)) (string, error) {
 		} else {
 			u.status = msg
 		}
+		if why != "" && err == nil {
+			u.status += " (" + why + ")"
+		}
 	})
 	return msg, err
 }
@@ -649,7 +681,7 @@ func (a *App) startup() {
 	a.loadConfig()
 	a.applyConfig()
 	a.ui.Set(func(u *UI) { u.ready = true })
-	if exe, running := RunningGame(); running {
+	if exe, running := a.gameRunning(); running {
 		a.ui.SetStatus("Close the game first, then Restore. " + exe + " was already running, so the cache was not restored. It will be backed up after the game exits.")
 		a.log.Logf("%s already running at start: restore skipped", exe)
 	} else {
@@ -658,26 +690,37 @@ func (a *App) startup() {
 	a.watch()
 }
 
+// Waits of the game watch: a session ends once every game process has been
+// gone for SessionQuiet, and one shorter than SessionMinPlay is not backed up.
+var (
+	SessionQuiet   = 60 * time.Second
+	SessionMinPlay = 2 * time.Minute
+)
+
 func (a *App) watch() {
-	seen := ""
+	s := Session{Quiet: SessionQuiet, MinPlay: SessionMinPlay}
 	for {
 		time.Sleep(3 * time.Second)
-		exe, running := RunningGame()
-		switch {
-		case running && seen == "":
-			seen = exe
+		exe, running := a.gameRunning()
+		now := time.Now()
+		switch s.Tick(running, exe, now) {
+		case SessionStarted:
 			a.log.Logf("%s started", exe)
 			a.ui.SetStatus(exe + " is running. The shader cache will be backed up after the game exits.")
-		case !running && seen != "":
-			// the driver flushes its cache on exit; give it a moment, and make sure the
-			// game did not just hand over from a launcher to the game exe
-			time.Sleep(20 * time.Second)
-			if _, again := RunningGame(); again {
-				continue
-			}
-			a.log.Logf("%s exited, backing up", seen)
-			seen = ""
-			a.run("Backup", func() (string, error) { return a.eng.Backup(false) }, true)
+		case SessionClosing:
+			a.log.Logf("game processes gone at %s; backing up if they stay gone for %s", s.LastSeen().Format("15:04:05"), SessionQuiet)
+			a.ui.SetStatus(fmt.Sprintf("Game closed at %s. Backing up in %d s if it stays closed.", s.LastSeen().Format("15:04"), int(SessionQuiet.Seconds())))
+		case SessionShort:
+			a.log.Logf("%s ran only %s (less than %s): not a game session, no backup", s.Name(), s.Played().Round(time.Second), SessionMinPlay)
+			a.ui.SetStatus(fmt.Sprintf("%s ran only %s, so nothing was backed up.", s.Name(), s.Played().Round(time.Second)))
+		case SessionEnded:
+			a.backup(fmt.Sprintf("Game exited at %s after %s", s.LastSeen().Format("15:04"), s.Played().Round(time.Minute)), false)
 		}
 	}
+}
+
+// backup runs a backup and says why it started, in the window and the log.
+func (a *App) backup(reason string, force bool) {
+	a.log.Logf("backup started: %s", reason)
+	a.runWhy("Backup", reason, func() (string, error) { return a.eng.Backup(force) }, true)
 }

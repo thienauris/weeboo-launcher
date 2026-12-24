@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/flate"
@@ -30,6 +32,9 @@ type FileRef struct {
 	Abs   string
 	Size  int64
 	Mod   time.Time
+	// Created is the NTFS creation time (100 ns since 1601), 0 if unknown.
+	// Vodka lists DXCache files by it (pipelines\driver-cache-files.txt).
+	Created int64
 }
 
 // Name is the file's name inside the zip.
@@ -63,7 +68,11 @@ func Scan(srcs []Source, logf func(string, ...any)) []FileRef {
 				logf("skip %s: %v", p, err)
 				return nil
 			}
-			out = append(out, FileRef{Token: s.Token, Rel: rel, Abs: p, Size: info.Size(), Mod: info.ModTime()})
+			var created int64
+			if a, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
+				created = int64(a.CreationTime.HighDateTime)<<32 | int64(a.CreationTime.LowDateTime)
+			}
+			out = append(out, FileRef{Token: s.Token, Rel: rel, Abs: p, Size: info.Size(), Mod: info.ModTime(), Created: created})
 			return nil
 		})
 	}
@@ -127,11 +136,73 @@ func WriteZip(dst string, files []FileRef, progress func(done, total int64), log
 			progress(done, total)
 		}
 	}
+	if err := writeMeta(z, written); err != nil {
+		out.Close()
+		return nil, nil, err
+	}
 	if err := z.Close(); err != nil {
 		out.Close()
 		return nil, nil, err
 	}
 	return written, skipped, out.Close()
+}
+
+// MetaToken names ShaderSync's own entries in the zip; MetaCreated lists each
+// file's creation time ("<100 ns since 1601> <zip name>" per line).
+const (
+	MetaToken   = "shadersync-meta"
+	MetaCreated = MetaToken + "/created.txt"
+)
+
+func writeMeta(z *zip.Writer, files []FileRef) error {
+	var b strings.Builder
+	for _, f := range files {
+		if f.Created > 0 {
+			fmt.Fprintf(&b, "%d %s\n", f.Created, f.Name())
+		}
+	}
+	w, err := z.CreateHeader(&zip.FileHeader{Name: MetaCreated, Method: zip.Deflate, Modified: time.Now()})
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(w, b.String())
+	return err
+}
+
+// readMeta parses MetaCreated.
+func readMeta(f *zip.File) map[string]int64 {
+	rc, err := f.Open()
+	if err != nil {
+		return nil
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(io.LimitReader(rc, 256<<20))
+	if err != nil {
+		return nil
+	}
+	m := map[string]int64{}
+	for _, line := range strings.Split(string(b), "\n") {
+		t, name, ok := strings.Cut(line, " ")
+		if n, err := strconv.ParseInt(t, 10, 64); ok && err == nil && n > 0 {
+			m[name] = n
+		}
+	}
+	return m
+}
+
+// setCreated gives a file back its creation time.
+func setCreated(path string, ft int64) error {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(p, windows.FILE_WRITE_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	c := windows.Filetime{LowDateTime: uint32(ft), HighDateTime: uint32(ft >> 32)}
+	return windows.SetFileTime(h, &c, nil, nil)
 }
 
 // addFile returns skip != nil when the file could not be read (the zip is
@@ -182,8 +253,11 @@ func VerifyZip(path string) (entries int, err error) {
 		if err != nil {
 			return 0, fmt.Errorf("%s: %w", f.Name, err)
 		}
+		if !strings.HasPrefix(f.Name, MetaToken+"/") {
+			entries++
+		}
 	}
-	return len(r.File), nil
+	return entries, nil
 }
 
 // safeRel turns a zip path into a relative Windows path, or "" if it would
@@ -218,7 +292,17 @@ func Extract(path string, targets map[string]string, progress func(done, total i
 		total += int64(f.UncompressedSize64)
 	}
 	missing := map[string]bool{}
+	var created map[string]int64
 	for _, f := range r.File {
+		if f.Name == MetaCreated {
+			created = readMeta(f)
+		}
+	}
+	restored := map[string]string{} // zip name -> file written
+	for _, f := range r.File {
+		if strings.HasPrefix(f.Name, MetaToken+"/") {
+			continue
+		}
 		done += int64(f.UncompressedSize64)
 		if strings.HasSuffix(f.Name, "/") {
 			continue
@@ -244,9 +328,17 @@ func Extract(path string, targets map[string]string, progress func(done, total i
 			res.Skipped++
 		} else {
 			res.Restored++
+			restored[f.Name] = filepath.Join(dir, rel)
 		}
 		if progress != nil {
 			progress(done, total)
+		}
+	}
+	for name, path := range restored {
+		if ft := created[name]; ft > 0 {
+			if err := setCreated(path, ft); err != nil {
+				logf("could not set the creation time of %s: %v", path, err)
+			}
 		}
 	}
 	return res, nil

@@ -35,6 +35,8 @@ type VodkaInfo struct {
 	CacheDir    string // where Vodka reads and writes its cache
 	CacheHow    string // why, see larpDir
 	DataDir     string
+	// GameDir is the game's folder from the launcher settings ("Game"), "" if unknown.
+	GameDir string
 	// Build is the VODKA-BUILD-ID stamped into vodka.exe, "" if none.
 	Build string
 	// LauncherConfig is the launcher-config.json that was read, "" if none.
@@ -236,6 +238,9 @@ func FindVodka(env Env, getenv func(string) string, dirs []string) VodkaInfo {
 	}
 	if v.Version == "" {
 		v.Version, v.VersionFrom = VodkaVersion(dirs...)
+	}
+	if g := strings.TrimSpace(lc.GameDir); g != "" {
+		v.GameDir = filepath.Clean(g)
 	}
 	v.CacheDir, v.CacheHow = larpDir(env, getenv, v.Exe, lc.CacheDir, "LARP_CACHE_DIR", "cache")
 	v.DataDir, _ = larpDir(env, getenv, v.Exe, lc.DataDir, "LARP_DATA_DIR", "data")

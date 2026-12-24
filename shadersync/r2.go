@@ -301,8 +301,10 @@ func (r R2) Put(key, file string, progress func(done, total int64)) error {
 	if err != nil || init.UploadId == "" {
 		return fmt.Errorf("start multipart upload: %v", err)
 	}
-	abort := func() {
-		drain(r.do("DELETE", key, map[string]string{"uploadId": init.UploadId}, nil, 0, "", nil, time.Minute))
+	abort := func() { // also after ctx was cancelled, so no parts are left behind
+		bg := r
+		bg.Ctx = nil
+		drain(bg.do("DELETE", key, map[string]string{"uploadId": init.UploadId}, nil, 0, "", nil, time.Minute))
 	}
 
 	type cpart struct {
@@ -344,6 +346,13 @@ func (r R2) Put(key, file string, progress func(done, total int64)) error {
 		abort()
 	}
 	return err
+}
+
+// PutCtx is Put that stops when ctx is cancelled (an unfinished multipart
+// upload is aborted).
+func (r R2) PutCtx(ctx context.Context, key, file string, progress func(done, total int64)) error {
+	r.Ctx = ctx
+	return r.Put(key, file, progress)
 }
 
 func xmlEscape(s string) string {
