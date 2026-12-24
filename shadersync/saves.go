@@ -312,7 +312,8 @@ func (e *Engine) BackupSaves(force bool) string {
 			e.partUpload("Saves", "unchanged")
 			return ""
 		}
-		if !force && !e.loadSavesState().Checked {
+		// unchecked saves go up only when strictly newer: the cloud keeps the older versions
+		if !force && !e.loadSavesState().Checked && newestMod(files) <= cloud.Newest() {
 			e.Logf("saves not uploaded: this session did not restore the cloud saves first (Back up now uploads them)")
 			return ""
 		}

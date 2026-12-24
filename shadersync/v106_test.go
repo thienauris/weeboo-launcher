@@ -59,34 +59,34 @@ func TestSession(t *testing.T) {
 	s := Session{Quiet: 60 * time.Second, MinPlay: 2 * time.Minute}
 	t0 := time.Date(2026, 12, 24, 17, 0, 0, 0, time.Local)
 	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
-	if s.Tick(false, "", at(0)) != SessionNone {
+	if s.Tick(false, "", time.Time{}, at(0)) != SessionNone {
 		t.Fatal("idle")
 	}
 	// a launcher probe of vodka.exe: 9 s, then gone
-	if s.Tick(true, "vodka.exe", at(3)) != SessionStarted || s.Tick(true, "vodka.exe", at(12)) != SessionNone {
+	if s.Tick(true, "vodka.exe", time.Time{}, at(3)) != SessionStarted || s.Tick(true, "vodka.exe", time.Time{}, at(12)) != SessionNone {
 		t.Fatal("start")
 	}
-	if s.Tick(false, "", at(15)) != SessionClosing || s.Tick(false, "", at(40)) != SessionNone {
+	if s.Tick(false, "", time.Time{}, at(15)) != SessionClosing || s.Tick(false, "", time.Time{}, at(40)) != SessionNone {
 		t.Fatal("closing")
 	}
-	if ev := s.Tick(false, "", at(75)); ev != SessionShort {
+	if ev := s.Tick(false, "", time.Time{}, at(75)); ev != SessionShort {
 		t.Fatal("a 9 s run is not a game session:", ev)
 	}
 	// a real session with a restart gap shorter than the quiet time
-	s.Tick(true, "vodka.exe", at(100))
-	s.Tick(true, "vodka.exe", at(400))
-	if s.Tick(false, "", at(403)) != SessionClosing {
+	s.Tick(true, "vodka.exe", time.Time{}, at(100))
+	s.Tick(true, "vodka.exe", time.Time{}, at(400))
+	if s.Tick(false, "", time.Time{}, at(403)) != SessionClosing {
 		t.Fatal("closing")
 	}
-	if s.Tick(true, "vodka.exe", at(430)) != SessionNone { // came back within 60 s
+	if s.Tick(true, "vodka.exe", time.Time{}, at(430)) != SessionNone { // came back within 60 s
 		t.Fatal("restart inside the quiet time continues the session")
 	}
-	s.Tick(true, "vodka.exe", at(1300))
-	s.Tick(false, "", at(1303))
-	if s.Tick(false, "", at(1350)) != SessionNone {
+	s.Tick(true, "vodka.exe", time.Time{}, at(1300))
+	s.Tick(false, "", time.Time{}, at(1303))
+	if s.Tick(false, "", time.Time{}, at(1350)) != SessionNone {
 		t.Fatal("not yet 60 s")
 	}
-	if s.Tick(false, "", at(1361)) != SessionEnded || s.Played() != 1200*time.Second || s.LastSeen() != at(1300) {
+	if s.Tick(false, "", time.Time{}, at(1361)) != SessionEnded || s.Played() != 1200*time.Second || s.LastSeen() != at(1300) {
 		t.Fatal("ended", s.Played(), s.LastSeen())
 	}
 }

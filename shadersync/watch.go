@@ -75,8 +75,21 @@ type proc struct {
 // launcher restarts itself and starts vodka.exe for short jobs, and the game
 // may run as a child, so the exe name alone is not enough.
 type GameTracker struct {
-	mu   sync.Mutex
-	pids map[uint32]string // the game's processes seen last time
+	// Created gives a process's creation time, zero if unknown; nil for none.
+	Created func(pid uint32) time.Time
+
+	mu      sync.Mutex
+	pids    map[uint32]string // the game's processes seen last time
+	created map[uint32]time.Time
+	started time.Time
+}
+
+// Started is the creation time of the earliest game process found by the
+// last Scan, zero if none or unknown.
+func (t *GameTracker) Started() time.Time {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.started
 }
 
 // Scan updates the tracker from a process list and returns one game process
@@ -136,6 +149,21 @@ func (t *GameTracker) Scan(ps []proc, dirs []string, pathOf func(uint32) string)
 				grew = true
 			}
 		}
+	}
+	t.started = time.Time{}
+	if t.Created != nil {
+		known := map[uint32]time.Time{}
+		for pid, name := range set {
+			c, ok := t.created[pid]
+			if !ok || !strings.EqualFold(t.pids[pid], name) { // new, or the pid was reused
+				c = t.Created(pid)
+			}
+			known[pid] = c
+			if !c.IsZero() && (t.started.IsZero() || c.Before(t.started)) {
+				t.started = c
+			}
+		}
+		t.created = known
 	}
 	t.pids = set
 	return first, first != ""
@@ -207,6 +235,20 @@ func RunningApps() []RunningApp {
 	return out
 }
 
+// processCreated is a process's creation time, zero if it cannot be read.
+func processCreated(pid uint32) time.Time {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return time.Time{}
+	}
+	defer windows.CloseHandle(h)
+	var c, e, k, u windows.Filetime
+	if windows.GetProcessTimes(h, &c, &e, &k, &u) != nil || c.Nanoseconds() <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, c.Nanoseconds())
+}
+
 func processPath(pid uint32) string {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
@@ -243,11 +285,16 @@ var newCallback = syscall.NewCallback
 
 // Session turns game-running samples into game sessions. A session ends once
 // every game process has been gone for Quiet. One shorter than MinPlay (a
-// probe or a restart of Vodka's launcher) is not a game session.
+// probe or a restart of Vodka's launcher) is not a game session, but only
+// when ShaderSync saw it start: a game already running at the first sample
+// always counts. The length runs from the creation time of the earliest game
+// process, not from when ShaderSync first saw it.
 type Session struct {
 	Quiet, MinPlay time.Duration
+	ticked         bool
 	active         bool
 	closing        bool
+	pre            bool // already running at the first sample
 	name           string
 	start, last    time.Time
 }
@@ -263,11 +310,22 @@ const (
 	SessionShort                // gone for Quiet, but it ran less than MinPlay
 )
 
-// Tick takes one sample.
-func (s *Session) Tick(running bool, name string, now time.Time) SessionEvent {
+// Tick takes one sample. started is the creation time of the earliest game
+// process running now, zero if unknown.
+func (s *Session) Tick(running bool, name string, started, now time.Time) SessionEvent {
+	first := !s.ticked
+	s.ticked = true
+	ev := s.tick(running, name, first, now)
+	if running && s.active && !started.IsZero() && started.Before(s.start) {
+		s.start = started
+	}
+	return ev
+}
+
+func (s *Session) tick(running bool, name string, first bool, now time.Time) SessionEvent {
 	switch {
 	case running && !s.active:
-		s.active, s.closing, s.name, s.start, s.last = true, false, name, now, now
+		s.active, s.closing, s.pre, s.name, s.start, s.last = true, false, first, name, now, now
 		return SessionStarted
 	case running:
 		s.last, s.closing = now, false
@@ -282,7 +340,7 @@ func (s *Session) Tick(running bool, name string, now time.Time) SessionEvent {
 		return SessionNone
 	}
 	s.active, s.closing = false, false
-	if s.last.Sub(s.start) < s.MinPlay {
+	if !s.pre && s.last.Sub(s.start) < s.MinPlay {
 		return SessionShort
 	}
 	return SessionEnded
@@ -291,11 +349,18 @@ func (s *Session) Tick(running bool, name string, now time.Time) SessionEvent {
 // Name is the game process the session started with.
 func (s *Session) Name() string { return s.name }
 
-// Played is how long the game ran (first to last sample seen running).
+// Played is how long the game ran, from the earliest game process's creation
+// (or first sample) to the last sample seen running.
 func (s *Session) Played() time.Duration { return s.last.Sub(s.start) }
 
 // LastSeen is when a game process was last seen.
 func (s *Session) LastSeen() time.Time { return s.last }
+
+// Started is when the session's earliest game process started.
+func (s *Session) Started() time.Time { return s.start }
+
+// WasRunning reports whether the game was already running when ShaderSync started watching.
+func (s *Session) WasRunning() bool { return s.pre }
 
 // launcherNames are the Vodka launcher's exe names (Tauri app "VODKA").
 var launcherNames = []string{"vodka-launcher.exe", "vodka launcher.exe"}

@@ -351,6 +351,7 @@ func (e *Engine) backupCache(force bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
 	}
+	superset := false // the local cache holds every file of the cloud copy
 	if len(versions) > 0 {
 		// the content decides: files touched but not changed are not uploaded again
 		if m, err := e.cloudManifest(versions[0].Key); err != nil {
@@ -359,6 +360,7 @@ func (e *Engine) backupCache(force bool) (string, error) {
 			hashed, failed := e.hashes().Fill(files, func(d, t int64) { e.progress("Comparing", d, t) })
 			e.hashes().Save()
 			d := m.Diff(files)
+			superset = len(d.Removed) == 0
 			if len(failed) == 0 && d.Empty() {
 				e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, versions[0].Key, "the last backup"
 				e.saveState()
@@ -374,7 +376,9 @@ func (e *Engine) backupCache(force bool) (string, error) {
 		e.saveManifest(files)
 		return "The cloud already has this exact cache, nothing uploaded.", nil
 	}
-	if !force && len(versions) > 0 && e.state.Restored == "" {
+	if !force && len(versions) > 0 && e.state.Restored == "" && superset {
+		e.Logf("this session did not restore the cloud cache, but the local cache holds every file of the cloud copy: uploading")
+	} else if !force && len(versions) > 0 && e.state.Restored == "" {
 		return "", errors.New("skipped automatic backup: this session did not restore the cloud cache first. Press \"Back up now\" to upload anyway")
 	}
 

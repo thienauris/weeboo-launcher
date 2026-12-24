@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.8"
+const version = "1.0.9"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -47,6 +47,7 @@ func main() {
 		app.cfgKey = Prefix + "_test-config.json"
 		app.cfgPath = filepath.Join(testRoot, "ShaderSync.json")
 	}
+	app.games.Created = processCreated
 	app.eng = &Engine{
 		Store:       app.store,
 		Env:         getEnv,
@@ -751,9 +752,13 @@ func (a *App) watch() {
 		time.Sleep(3 * time.Second)
 		exe, running := a.gameRunning()
 		now := time.Now()
-		switch s.Tick(running, exe, now) {
+		switch s.Tick(running, exe, a.games.Started(), now) {
 		case SessionStarted:
-			a.log.Logf("%s started", exe)
+			if s.WasRunning() {
+				a.log.Logf("%s was already running when ShaderSync started (since %s); it is backed up when it exits", exe, s.Started().Format("15:04:05"))
+			} else {
+				a.log.Logf("%s started", exe)
+			}
 			a.ui.SetStatus(exe + " is running. The shader cache will be backed up after the game exits.")
 		case SessionClosing:
 			a.log.Logf("game processes gone at %s; backing up if they stay gone for %s", s.LastSeen().Format("15:04:05"), SessionQuiet)
@@ -762,9 +767,21 @@ func (a *App) watch() {
 			a.log.Logf("%s ran only %s (less than %s): not a game session, no backup", s.Name(), s.Played().Round(time.Second), SessionMinPlay)
 			a.ui.SetStatus(fmt.Sprintf("%s ran only %s, so nothing was backed up.", s.Name(), s.Played().Round(time.Second)))
 		case SessionEnded:
-			a.backup(fmt.Sprintf("Game exited at %s after %s", s.LastSeen().Format("15:04"), s.Played().Round(time.Minute)), false)
+			why := fmt.Sprintf("Game exited at %s after %s", s.LastSeen().Format("15:04"), playedText(s.Played()))
+			if s.WasRunning() {
+				why += ", running since before ShaderSync started"
+			}
+			a.backup(why, false)
 		}
 	}
+}
+
+// playedText is a session length: whole minutes, or seconds under a minute.
+func playedText(d time.Duration) string {
+	if d < time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return d.Round(time.Minute).String()
 }
 
 // backup runs a backup and says why it started, in the window and the log.
