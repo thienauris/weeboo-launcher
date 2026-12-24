@@ -116,7 +116,7 @@ func TestManifestAfterRestore(t *testing.T) {
 	if src.ModTime().Unix() != dst.ModTime().Unix() {
 		t.Fatal("mtime not kept", src.ModTime(), dst.ModTime())
 	}
-	if msg, err := eb.Backup(true); err != nil || msg != "Cache unchanged since restore, nothing to upload." {
+	if msg, err := eb.Backup(true); err != nil || msg != "Shader cache unchanged since restore, nothing to upload." {
 		t.Fatal(msg, err)
 	}
 	write(t, filepath.Join(b.LocalAppData, `NVIDIA\DXCache\c.nvph`), "new")
@@ -127,7 +127,7 @@ func TestManifestAfterRestore(t *testing.T) {
 	if !strings.Contains(joined, "changed since restore: 1 added, 0 changed, 0 removed") || !strings.Contains(joined, "nvidia-dxcache/c.nvph") {
 		t.Fatal(joined)
 	}
-	if msg, _ := eb.Backup(false); msg != "Cache unchanged since the last backup, nothing to upload." {
+	if msg, _ := eb.Backup(false); msg != "Shader cache unchanged since the last backup, nothing to upload." {
 		t.Fatal(msg)
 	}
 }
@@ -238,7 +238,15 @@ func TestFamilyFallback(t *testing.T) {
 	if _, err := eb.Backup(false); err != nil {
 		t.Fatal(err)
 	}
-	all, _ := store.List(Prefix)
+	var all []Object
+	objs, _ := store.List(Prefix)
+	for _, o := range objs {
+		if strings.HasSuffix(o.Key, ".zip") {
+			all = append(all, o)
+		} else if !strings.HasSuffix(o.Key, ".manifest.json") || !strings.Contains(o.Key, "/vodka-0.9.2/") {
+			t.Fatalf("left behind: %s", o.Key)
+		}
+	}
 	if len(all) != 1 || !strings.Contains(all[0].Key, "/vodka-0.9.2/") {
 		t.Fatalf("want only the vodka-0.9.2 backup: %+v", all)
 	}

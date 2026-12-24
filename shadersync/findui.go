@@ -82,6 +82,7 @@ type lvItem struct {
 type FindRow struct {
 	Candidate
 	Checked bool
+	Info    bool // shown for information, never added to the extra folders
 }
 
 // findWindow is the "Find caches" window. Rows and status may be set from any

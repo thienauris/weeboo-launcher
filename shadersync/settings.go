@@ -41,9 +41,37 @@ type VodkaSettings struct {
 	SettingsINI    string `json:"settingsIni,omitempty"`
 }
 
+// sum identifies the owner's settings: the launcher config without this PC's
+// folders and display, in a canonical form, and settings.ini. A copy restored
+// onto another PC therefore has the same sum as the cloud copy.
 func (s VodkaSettings) sum() string {
-	h := sha256.Sum256([]byte(s.LauncherConfig + "\x00" + s.SettingsINI))
+	h := sha256.Sum256([]byte(portableConfig(s.LauncherConfig) + "\x00" + s.SettingsINI))
 	return hex.EncodeToString(h[:])
+}
+
+// portableConfig is a launcher config without "paths" and the machine launch
+// options, with sorted keys and numbers kept as written.
+func portableConfig(text string) string {
+	if text == "" {
+		return ""
+	}
+	d := json.NewDecoder(strings.NewReader(text))
+	d.UseNumber()
+	var c map[string]any
+	if d.Decode(&c) != nil || c == nil {
+		return text
+	}
+	delete(c, "paths")
+	if l, ok := c["launch"].(map[string]any); ok {
+		for _, k := range machineLaunchKeys {
+			delete(l, k)
+		}
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return text
+	}
+	return string(b)
 }
 
 // settingsState survives restarts of the app within one rental session.
@@ -76,20 +104,26 @@ var launcherPathKeys = []string{"gameDir", "larpExe", "dataDir", "cacheDir", "bi
 // machineLaunchKeys are launch options that belong to this PC, not the owner.
 var machineLaunchKeys = []string{"gameDisplay"}
 
-// settingsINI is settings.ini for a launcher-config.json text and the fallback data folder.
-func settingsINI(config []byte, dataDir string) string {
+// vodkaDataDir is the data folder named in a launcher-config.json text, else fallback.
+func vodkaDataDir(config []byte, fallback string) string {
 	var c struct {
 		Paths struct {
 			DataDir string `json:"dataDir"`
 		} `json:"paths"`
 	}
 	if json.Unmarshal(trimBOM(config), &c) == nil && strings.TrimSpace(c.Paths.DataDir) != "" {
-		dataDir = filepath.Clean(strings.TrimSpace(c.Paths.DataDir))
+		return filepath.Clean(strings.TrimSpace(c.Paths.DataDir))
 	}
-	if dataDir == "" {
+	return fallback
+}
+
+// settingsINI is settings.ini for a launcher-config.json text and the fallback data folder.
+func settingsINI(config []byte, dataDir string) string {
+	d := vodkaDataDir(config, dataDir)
+	if d == "" {
 		return ""
 	}
-	return filepath.Join(dataDir, VodkaTitleDir, "settings.ini")
+	return filepath.Join(d, VodkaTitleDir, "settings.ini")
 }
 
 func trimBOM(b []byte) []byte { return bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")) }
@@ -225,6 +259,7 @@ func (e *Engine) RestoreSettings() string {
 	defer cleanup()
 	if err := e.Store.Get(e.SettingsKey, tmp, 0, nil); errors.Is(err, ErrNotFound) {
 		e.Logf("no Vodka settings in the cloud yet; this PC's are uploaded with the next backup")
+		e.partRestore("Settings", "none in the cloud yet")
 		st.Restored = true
 		e.saveSettingsState(st)
 		return ""
@@ -271,53 +306,122 @@ func (e *Engine) RestoreSettings() string {
 	e.settingsChanged = len(changed) > 0
 	if len(changed) == 0 {
 		e.Logf("Vodka settings from %s already in place", s.Saved)
+		e.partRestore("Settings", "already in place")
 		return ""
 	}
+	e.partRestore("Settings", fmt.Sprintf("restored %d files", len(changed)))
 	e.Logf("Vodka settings restored from %s (this PC's folders kept): %s", s.Saved, strings.Join(changed, ", "))
 	return "Vodka settings restored."
 }
 
-// BackupSettings uploads the Vodka settings files when they changed. Without
-// force it never replaces a cloud copy this session did not restore.
-func (e *Engine) BackupSettings(force bool) {
+// BackupSettings uploads the Vodka settings files when they differ from the
+// cloud copy. Without force it never replaces a cloud copy this session did
+// not restore. It returns a sentence for the backup message, "" if none.
+func (e *Engine) BackupSettings(force bool) string {
 	if e.VodkaSettings == nil {
-		return
+		return ""
 	}
 	t, ok := e.VodkaSettings()
 	if !ok || e.SettingsKey == "" {
-		return
+		return ""
 	}
 	s := ReadVodkaSettings(t)
 	if s.LauncherConfig == "" && s.SettingsINI == "" {
-		return
+		return ""
 	}
 	st := e.loadSettingsState()
-	if s.sum() == st.Uploaded {
-		return
+	cloud, err := e.cloudSettings()
+	if err != nil {
+		e.Logf("Vodka settings not uploaded: %v", err)
+		return ""
 	}
-	if !force && !st.Restored {
+	if cloud != nil && cloud.sum() == s.sum() {
+		e.Logf("Settings unchanged, nothing to upload")
+		e.partUpload("Settings", "unchanged")
+		return ""
+	}
+	if !force && !st.Restored && cloud != nil {
 		e.Logf("Vodka settings not uploaded: this session did not restore the cloud copy first (Back up now uploads them)")
-		return
+		return ""
+	}
+	var what []string
+	if cloud == nil || portableConfig(cloud.LauncherConfig) != portableConfig(s.LauncherConfig) {
+		what = append(what, "launcher-config.json")
+	}
+	if cloud == nil || cloud.SettingsINI != s.SettingsINI {
+		what = append(what, "settings.ini")
 	}
 	s.Saved = time.Now().Format("2006-01-02 15:04")
 	b, _ := json.MarshalIndent(s, "", "  ")
 	tmp, cleanup, err := e.tempFile("vodka-settings.json")
 	if err != nil {
 		e.Logf("Vodka settings: %v", err)
-		return
+		return ""
 	}
 	defer cleanup()
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		e.Logf("Vodka settings: %v", err)
-		return
+		return ""
 	}
 	if err := e.Store.Put(e.SettingsKey, tmp, nil); err != nil {
 		e.Logf("Vodka settings not uploaded: %v", err)
-		return
+		return "Vodka settings could not be uploaded (see log)."
+	}
+	if err := e.putSettingsManifest(s); err != nil {
+		e.Logf("could not upload the settings manifest: %v", err)
 	}
 	st.Restored, st.Uploaded = true, s.sum()
 	e.saveSettingsState(st)
-	e.Logf("Vodka settings uploaded (launcher-config.json %v, settings.ini %v)", s.LauncherConfig != "", s.SettingsINI != "")
+	e.Logf("Vodka settings uploaded, changed: %s", strings.Join(what, ", "))
+	e.partUpload("Settings", fmt.Sprintf("uploaded %d files", len(what)))
+	return "Vodka settings uploaded."
+}
+
+// cloudSettings downloads the cloud copy; nil, nil when there is none.
+func (e *Engine) cloudSettings() (*VodkaSettings, error) {
+	tmp, cleanup, err := e.tempFile("vodka-settings.json")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	if err := e.Store.Get(e.SettingsKey, tmp, 0, nil); errors.Is(err, ErrNotFound) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(tmp)
+	if err != nil {
+		return nil, err
+	}
+	var s VodkaSettings
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, fmt.Errorf("the cloud copy is damaged: %w", err)
+	}
+	return &s, nil
+}
+
+// putSettingsManifest uploads <settings>.manifest.json: each file's size and SHA-256.
+func (e *Engine) putSettingsManifest(s VodkaSettings) error {
+	m := CloudManifest{Archive: filepath.Base(e.SettingsKey)}
+	for _, f := range []struct{ name, text string }{{"launcher-config.json", s.LauncherConfig}, {"settings.ini", s.SettingsINI}} {
+		if f.text != "" {
+			h := sha256.Sum256([]byte(f.text))
+			m.Files = append(m.Files, CloudFile{Path: f.name, Size: int64(len(f.text)), SHA256: hex.EncodeToString(h[:])})
+		}
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp, cleanup, err := e.tempFile("manifest.json")
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return e.Store.Put(strings.TrimSuffix(e.SettingsKey, ".json")+".manifest.json", tmp, nil)
 }
 
 // SettingsChanged reports whether the last restore wrote a settings file.

@@ -221,7 +221,7 @@ func TestR2Settings(t *testing.T) {
 	}
 	store := R2{}
 	key := fmt.Sprintf("%s_test-%d-vodka-settings.json", Prefix, time.Now().UnixNano())
-	t.Cleanup(func() { store.Del(key) })
+	t.Cleanup(func() { store.Del(key); store.Del(strings.TrimSuffix(key, ".json") + ".manifest.json") })
 	ra, rb := t.TempDir(), t.TempDir()
 	a, b := vodkaPC(t, ra), vodkaPC(t, rb)
 	write(t, a.Config, `{"paths":{"dataDir":`+js(a.DataDir)+`},"launch":{"console":"series-x"}}`)
@@ -240,5 +240,54 @@ func TestR2Settings(t *testing.T) {
 	}
 	if read(t, filepath.Join(b.DataDir, VodkaTitleDir, "settings.ini")) != "taa = 0\n" || !strings.Contains(read(t, b.Config), "series-x") {
 		t.Fatal("not restored")
+	}
+}
+
+// TestR2Saves sends saves through the real bucket under a test key: upload,
+// unchanged skip, restore onto an empty PC, newer local kept. The key is deleted after.
+func TestR2Saves(t *testing.T) {
+	if os.Getenv("SHADERSYNC_R2") == "" {
+		t.Skip("set SHADERSYNC_R2=1 to use the real bucket")
+	}
+	store := R2{}
+	skey := fmt.Sprintf("_test-%d-saves/%s", time.Now().UnixNano(), VodkaTitleDir)
+	t.Cleanup(func() {
+		objs, _ := store.List(Prefix + skey + "/")
+		for _, o := range objs {
+			store.Del(o.Key)
+		}
+		store.Del(Prefix + skey + "-settings.json")
+		store.Del(Prefix + skey + "-settings.manifest.json")
+		if left, _ := store.List(Prefix + skey); len(left) != 0 {
+			t.Errorf("test key not cleaned up: %v", left)
+		}
+	})
+	mk := func(root string) (*Engine, string) {
+		e, dir := savesEngine(t, store, root)
+		e.SavesKey, e.SettingsKey = skey, Prefix+skey+"-settings.json"
+		return e, dir
+	}
+	t0 := time.Date(2026, 12, 24, 18, 16, 0, 0, time.Local)
+	ea, sa := mk(t.TempDir())
+	writeAt(t, filepath.Join(sa, `0009000000000001\SARC0000\data`), "gone fishing 3%", t0)
+	ea.Restore()
+	if msg := ea.BackupSaves(false); !strings.Contains(msg, "Saves uploaded") {
+		t.Fatal(msg)
+	}
+	if msg := ea.BackupSaves(false); msg != "" || !strings.HasSuffix(ea.Parts()["Saves"].Upload, "unchanged") {
+		t.Fatal("second backup must be skipped:", msg)
+	}
+	objs, _ := store.List(Prefix + skey + "/")
+	if len(objs) != 2 {
+		t.Fatalf("want the archive and its manifest: %+v", objs)
+	}
+	eb, sb := mk(t.TempDir())
+	if msg := eb.RestoreSaves(); !strings.Contains(msg, "Saves restored") || read(t, filepath.Join(sb, `0009000000000001\SARC0000\data`)) != "gone fishing 3%" {
+		t.Fatal(msg)
+	}
+	ec, sc := mk(t.TempDir())
+	writeAt(t, filepath.Join(sc, `0009000000000001\SARC0000\data`), "newer", t0.Add(time.Hour))
+	if msg := ec.RestoreSaves(); msg != "Local saves are newer than the cloud copy; kept local." {
+		t.Fatal(msg)
 	}
 }

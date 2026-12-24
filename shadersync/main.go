@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.7"
+const version = "1.0.8"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -62,6 +62,9 @@ func main() {
 		},
 	}
 	app.eng.VodkaSettings = app.settingsTarget
+	app.eng.SavesKey = app.keyPrefix + "saves/" + VodkaTitleDir
+	app.eng.OnParts = func(p map[string]PartStatus) { ui.Set(func(u *UI) { u.parts = partLines(p) }) }
+	ui.parts = partLines(app.eng.Parts())
 	app.eng.Report = func(text string) {
 		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
 		ui.Set(func(u *UI) { u.details = text })
@@ -153,6 +156,15 @@ func (a *App) profile() []Source {
 		return nil
 	}
 	return []Source{a.vodka.Source(bigSize(a.vodka.CacheDir) < VodkaBigLimit)}
+}
+
+// partLines are the window's lines for the shader cache, settings and saves.
+func partLines(p map[string]PartStatus) [3]string {
+	var out [3]string
+	for i, n := range PartNames {
+		out[i] = p[n].Line(n)
+	}
+	return out
 }
 
 // settingsTarget is where the Vodka launcher keeps its settings here.
@@ -568,11 +580,13 @@ func (a *App) scan() {
 	a.cfgMu.Unlock()
 	var rows []FindRow
 	listed := map[string]bool{}
-	if active && v.DataDir != "" && dirExists(v.DataDir) { // offered, never ticked by default
-		m := measure(v.DataDir)
-		m.Portable, m.Reason = env.Portable(v.DataDir), "vodka data"
-		rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
-		listed[strings.ToLower(m.Portable)] = true
+	if t, ok := a.settingsTarget(); ok { // synced on their own; shown for information only
+		if d := SavesDir(t); d != "" {
+			m := measure(d)
+			m.Dir, m.Portable, m.Reason = d, env.Portable(d), "SAVES: synced separately (info only)"
+			rows = append(rows, FindRow{Candidate: m, Checked: true, Info: true})
+			listed[strings.ToLower(m.Portable)] = true
+		}
 	}
 	if active && v.CacheDir != "" { // left out by default: offered unticked
 		offer := append([]string(nil), VodkaSkipSubs...)
@@ -635,7 +649,7 @@ func (a *App) findCommand(id int, rows []FindRow) {
 	case idFindSave:
 		var picked []string
 		for _, r := range rows {
-			if r.Checked {
+			if r.Checked && !r.Info {
 				picked = append(picked, r.Portable)
 			}
 		}

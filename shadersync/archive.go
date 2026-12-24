@@ -35,6 +35,8 @@ type FileRef struct {
 	// Created is the NTFS creation time (100 ns since 1601), 0 if unknown.
 	// Vodka lists DXCache files by it (pipelines\driver-cache-files.txt).
 	Created int64
+	// Sum is the SHA-256 of the content (hex), "" until hashed or packed.
+	Sum string
 }
 
 // Name is the file's name inside the zip.
@@ -120,7 +122,7 @@ func WriteZip(dst string, files []FileRef, progress func(done, total int64), log
 	z := newZipWriter(out)
 	total, done := TotalSize(files), int64(0)
 	for _, f := range files {
-		ok, err := addFile(z, f)
+		sum, ok, err := addFile(z, f)
 		if err != nil {
 			out.Close()
 			return nil, nil, err
@@ -129,6 +131,7 @@ func WriteZip(dst string, files []FileRef, progress func(done, total int64), log
 			skipped = append(skipped, f)
 			logf("skip locked/unreadable %s: %v", f.Abs, ok)
 		} else {
+			f.Sum = sum
 			written = append(written, f)
 		}
 		done += f.Size
@@ -205,35 +208,37 @@ func setCreated(path string, ft int64) error {
 	return windows.SetFileTime(h, &c, nil, nil)
 }
 
-// addFile returns skip != nil when the file could not be read (the zip is
-// still fine), err != nil when the zip itself is broken.
-func addFile(z *zip.Writer, f FileRef) (skip, err error) {
+// addFile returns the content's SHA-256, skip != nil when the file could not
+// be read (the zip is still fine), err != nil when the zip itself is broken.
+func addFile(z *zip.Writer, f FileRef) (sum string, skip, err error) {
 	in, e := openShared(f.Abs)
 	if e != nil {
-		return e, nil
+		return "", e, nil
 	}
 	defer in.Close()
+	h := sha256.New()
 	hdr := &zip.FileHeader{Name: f.Name(), Method: zip.Deflate, Modified: f.Mod}
 	if f.Size <= bufferLimit {
 		b, e := io.ReadAll(in)
 		if e != nil {
-			return e, nil
+			return "", e, nil
 		}
 		w, err := z.CreateHeader(hdr)
 		if err != nil {
-			return nil, err
+			return "", nil, err
 		}
+		h.Write(b)
 		_, err = io.Copy(w, bytes.NewReader(b))
-		return nil, err
+		return hex.EncodeToString(h.Sum(nil)), nil, err
 	}
 	w, err := z.CreateHeader(hdr)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if _, e := io.Copy(w, in); e != nil {
-		return nil, fmt.Errorf("read %s while packing: %w", f.Abs, e)
+	if _, e := io.Copy(io.MultiWriter(w, h), in); e != nil {
+		return "", nil, fmt.Errorf("read %s while packing: %w", f.Abs, e)
 	}
-	return nil, nil
+	return hex.EncodeToString(h.Sum(nil)), nil, nil
 }
 
 // VerifyZip reads every entry; archive/zip checks each CRC-32 at the end.

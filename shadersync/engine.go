@@ -82,6 +82,15 @@ type Engine struct {
 	SettingsKey     string
 	LauncherRunning func() (string, bool)
 	settingsChanged bool
+	// SavesKey is the cache key of the saves archives ("saves/<title id>"), "" for none.
+	SavesKey string
+	// OnParts gets the status of each part (Shader cache, Settings, Saves) when one changes.
+	OnParts func(map[string]PartStatus)
+
+	hashOnce  sync.Once
+	hashCache *HashCache
+	partsMu   sync.Mutex
+	parts     map[string]PartStatus
 
 	mu    sync.Mutex
 	jobMu sync.Mutex
@@ -195,16 +204,26 @@ func (e *Engine) Restore() (string, error) {
 		return "", &GameRunningError{exe, "Close the game first, then Restore"}
 	}
 	e.settingsChanged = false
-	note := e.RestoreSettings()
-	msg, err := e.restoreCache()
-	if note != "" {
-		if err != nil {
-			e.Logf("%s", note)
-		} else {
-			msg += " " + note
-		}
+	var notes []string
+	if n := e.RestoreSettings(); n != "" {
+		notes = append(notes, n)
 	}
-	return msg, err
+	if n := e.RestoreSaves(); n != "" {
+		notes = append(notes, n)
+	}
+	msg, err := e.restoreCache()
+	return joinNotes(msg, notes, err)
+}
+
+// joinNotes adds the settings and saves sentences to the cache's message.
+func joinNotes(msg string, notes []string, err error) (string, error) {
+	if len(notes) == 0 {
+		return msg, err
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w. %s", err, strings.Join(notes, " "))
+	}
+	return strings.TrimSpace(msg + " " + strings.Join(notes, " ")), nil
 }
 
 func (e *Engine) restoreCache() (string, error) {
@@ -225,6 +244,7 @@ func (e *Engine) restoreCache() (string, error) {
 		}
 	}
 	if len(versions) == 0 {
+		e.partRestore("Shader cache", "none in the cloud yet")
 		return "No cloud cache for " + e.Key + " yet. It will be backed up after you play.", nil
 	}
 	var lastErr error
@@ -261,6 +281,12 @@ func (e *Engine) restoreOne(v Version) (string, error) {
 		return "", err
 	}
 	after := scanAll(srcs, e.Logf)
+	if m, err := e.cloudManifest(v.Key); err != nil {
+		e.Logf("cache manifest: %v", err)
+	} else {
+		e.seedHashes(m, after)
+	}
+	e.partRestore("Shader cache", fmt.Sprintf("restored %d files", res.Restored))
 	e.state.Restored = v.Key
 	e.state.LastFP = Fingerprint(after)
 	e.state.LastWhat = "restore"
@@ -286,7 +312,21 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if exe, running := e.GameRunning(); running {
 		return "", &GameRunningError{exe, "Close the game first, then Back up, so the driver finishes writing its cache"}
 	}
-	e.BackupSettings(force)
+	var notes []string
+	if n := e.BackupSettings(force); n != "" {
+		notes = append(notes, n)
+	}
+	if n := e.BackupSaves(force); n != "" {
+		notes = append(notes, n)
+	}
+	msg, err := e.backupCache(force)
+	if err == nil && (strings.Contains(msg, "unchanged") || strings.Contains(msg, "exact cache")) {
+		e.partUpload("Shader cache", "unchanged")
+	}
+	return joinNotes(msg, notes, err)
+}
+
+func (e *Engine) backupCache(force bool) (string, error) {
 	srcs := e.sources()
 	files := scanAll(srcs, e.Logf)
 	e.report(Summary(srcs, files, nil))
@@ -301,15 +341,32 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if m := e.loadManifest(); m != nil {
 		d := m.Diff(files)
 		if d.Empty() {
-			return "Cache unchanged since " + since + ", nothing to upload.", nil
+			return "Shader cache unchanged since " + since + ", nothing to upload.", nil
 		}
 		e.Logf("changed since %s: %s", since, d.Text(20))
 	} else if fp == e.state.LastFP {
-		return "Cache unchanged since " + since + ", nothing to upload.", nil
+		return "Shader cache unchanged since " + since + ", nothing to upload.", nil
 	}
 	versions, err := e.Versions()
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
+	}
+	if len(versions) > 0 {
+		// the content decides: files touched but not changed are not uploaded again
+		if m, err := e.cloudManifest(versions[0].Key); err != nil {
+			e.Logf("cache manifest: %v", err)
+		} else if m != nil {
+			hashed, failed := e.hashes().Fill(files, func(d, t int64) { e.progress("Comparing", d, t) })
+			e.hashes().Save()
+			d := m.Diff(files)
+			if len(failed) == 0 && d.Empty() {
+				e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, versions[0].Key, "the last backup"
+				e.saveState()
+				e.saveManifest(files)
+				return "Shader cache unchanged (same content as the cloud copy), nothing to upload.", nil
+			}
+			e.Logf("compared with the cloud copy (%d files read, %d unreadable): %s", hashed, len(failed), d.Text(20))
+		}
 	}
 	if len(versions) > 0 && versions[0].FP == fp {
 		e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, versions[0].Key, "the last backup"
@@ -353,6 +410,14 @@ func (e *Engine) Backup(force bool) (string, error) {
 	} else if err != nil {
 		return "", fmt.Errorf("upload failed, the cloud copy was not changed: %w", err)
 	}
+	for _, f := range written {
+		e.hashes().Put(f, f.Sum)
+	}
+	e.hashes().Save()
+	if err := e.putManifest(key, written); err != nil {
+		e.Logf("could not upload the manifest of %s: %v", key, err)
+	}
+	e.partUpload("Shader cache", fmt.Sprintf("uploaded %d files", len(written)))
 	restoredFrom := e.state.Restored
 	// the whole scan, so a file that stays locked does not count as new next time
 	e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, key, "the last backup"
@@ -368,7 +433,7 @@ func (e *Engine) Backup(force bool) (string, error) {
 			if v.Key == key {
 				continue
 			}
-			if err := e.Store.Del(v.Key); err != nil {
+			if err := e.delVersion(v.Key); err != nil {
 				e.Logf("could not delete old backup %s: %v", v.Key, err)
 			} else {
 				e.Logf("deleted old backup %s", v.Key)
@@ -377,7 +442,7 @@ func (e *Engine) Backup(force bool) (string, error) {
 	}
 	// the fallback backup this session restored from is now part of the new one
 	if k, _, _, ok := ParseObjectKey(restoredFrom); ok && e.inFamily(k) && e.checkUploaded(key, st.Size()) == nil {
-		if err := e.Store.Del(restoredFrom); err != nil {
+		if err := e.delVersion(restoredFrom); err != nil {
 			e.Logf("could not delete old backup %s: %v", restoredFrom, err)
 		} else {
 			e.Logf("key migration done: deleted %s, now stored as %s", restoredFrom, key)

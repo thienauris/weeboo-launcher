@@ -17,7 +17,9 @@ type hideStore struct {
 }
 
 func (h *hideStore) Put(key, file string, p func(int64, int64)) error {
-	h.hide = key
+	if strings.HasSuffix(key, ".zip") { // the archive, not its manifest
+		h.hide = key
+	}
 	return h.memStore.Put(key, file, p)
 }
 

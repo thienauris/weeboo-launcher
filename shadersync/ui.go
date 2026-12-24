@@ -179,6 +179,7 @@ type UI struct {
 	lblGame      windows.HWND
 	lblVodka     windows.HWND
 	lblVodkaSubs windows.HWND
+	lblParts     [3]windows.HWND
 	inst         uintptr
 	dpi          uintptr
 	find         findWindow
@@ -201,7 +202,8 @@ type UI struct {
 	status    string
 	progText  string
 	details   string // per-folder backup summary
-	prog      int    // 0..1000
+	parts     [3]string
+	prog      int // 0..1000
 	busy      bool
 	ready     bool // GPU known: restore/backup allowed
 }
@@ -279,7 +281,10 @@ func (u *UI) Create(show bool) error {
 	pSendMessage.Call(uintptr(u.bar), pbmSetRange32, 0, 1000)
 	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 156, W, 20)
 	// read-only, scrollable, selectable so the summary can be copied or screenshotted
-	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 180, W, 174)
+	for i := range u.lblParts {
+		u.lblParts[i] = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 178+i*20, W, 20)
+	}
+	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 242, W, 112)
 	mono, _, _ := pCreateFont.Call(uintptr(-int(u.scale(dpi, 13))), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Consolas"))))
 	pSendMessage.Call(uintptr(u.editDetails), wmSetFont, mono, 1) // columns line up
 	u.btns = map[int]windows.HWND{}
@@ -353,8 +358,11 @@ func (u *UI) SetStatus(s string) { u.Set(func(u *UI) { u.status = s }) }
 func (u *UI) apply() {
 	u.mu.Lock()
 	gpu, status, pt, prog, busy, ready, details, game := u.gpuText, u.status, u.progText, u.prog, u.busy, u.ready, u.details, u.gameText
-	vodka, subs := u.vodkaText, u.vodkaSubs
+	vodka, subs, parts := u.vodkaText, u.vodkaSubs, u.parts
 	u.mu.Unlock()
+	for i, h := range u.lblParts {
+		pSetWindowText.Call(uintptr(h), uintptr(unsafe.Pointer(u16(parts[i]))))
+	}
 	pSetWindowText.Call(uintptr(u.lblVodka), uintptr(unsafe.Pointer(u16(vodka))))
 	pSetWindowText.Call(uintptr(u.lblVodkaSubs), uintptr(unsafe.Pointer(u16(subs))))
 	pSetWindowText.Call(uintptr(u.lblGame), uintptr(unsafe.Pointer(u16(game))))
