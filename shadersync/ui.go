@@ -177,6 +177,7 @@ type UI struct {
 	font         uintptr
 	lblGPU       windows.HWND
 	lblGame      windows.HWND
+	lblVodka     windows.HWND
 	inst         uintptr
 	dpi          uintptr
 	find         findWindow
@@ -191,15 +192,16 @@ type UI struct {
 
 	OnCommand func(id int)
 
-	mu       sync.Mutex
-	gpuText  string
-	gameText string
-	status   string
-	progText string
-	details  string // per-folder backup summary
-	prog     int    // 0..1000
-	busy     bool
-	ready    bool // GPU known: restore/backup allowed
+	mu        sync.Mutex
+	gpuText   string
+	gameText  string
+	vodkaText string
+	status    string
+	progText  string
+	details   string // per-folder backup summary
+	prog      int    // 0..1000
+	busy      bool
+	ready     bool // GPU known: restore/backup allowed
 }
 
 // FocusExisting brings up the window of an instance that is already running.
@@ -246,7 +248,7 @@ func (u *UI) Create(show bool) error {
 	}
 	u.dpi = dpi
 	style := uintptr(wsOverlapped | wsCaption | wsSysMenu | wsMinimizeBox)
-	rc := struct{ L, T, R, B int32 }{0, 0, int32(u.scale(dpi, 652)), int32(u.scale(dpi, 384))}
+	rc := struct{ L, T, R, B int32 }{0, 0, int32(u.scale(dpi, 652)), int32(u.scale(dpi, 406))}
 	pAdjustWindowRectEx.Call(uintptr(unsafe.Pointer(&rc)), style, 0, 0)
 	w, h := rc.R-rc.L, rc.B-rc.T
 	sw, _, _ := pGetSystemMetrics.Call(0)
@@ -268,12 +270,13 @@ func (u *UI) Create(show bool) error {
 	const W = 628
 	u.lblGPU = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 10, W, 20)
 	u.lblGame = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 32, W, 20)
-	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 56, W, 38)
-	u.bar = child("msctls_progress32", "", 0, 0, 12, 98, W, 16)
+	u.lblVodka = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 54, W, 20)
+	u.lblStatus = child("STATIC", "", ssLeft, 0, 12, 78, W, 38)
+	u.bar = child("msctls_progress32", "", 0, 0, 12, 120, W, 16)
 	pSendMessage.Call(uintptr(u.bar), pbmSetRange32, 0, 1000)
-	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 118, W, 20)
+	u.lblProg = child("STATIC", "", ssLeft|ssEndEllipsis, 0, 12, 140, W, 20)
 	// read-only, scrollable, selectable so the summary can be copied or screenshotted
-	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 142, W, 190)
+	u.editDetails = child("EDIT", "", esMultiline|esReadOnly|esAutoVScroll|wsVScroll|wsBorder, 0, 12, 164, W, 190)
 	mono, _, _ := pCreateFont.Call(uintptr(-int(u.scale(dpi, 13))), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(u16("Consolas"))))
 	pSendMessage.Call(uintptr(u.editDetails), wmSetFont, mono, 1) // columns line up
 	u.btns = map[int]windows.HWND{}
@@ -281,7 +284,7 @@ func (u *UI) Create(show bool) error {
 		id   int
 		text string
 	}{{idRestore, "Restore now"}, {idBackup, "Back up now"}, {idFind, "Find caches..."}, {idGame, "Game..."}, {idLog, "Open log"}, {idQuit, "Quit"}} {
-		u.btns[b.id] = child("BUTTON", b.text, bsPushButton|wsTabStop, b.id, 12+i*106, 342, 98, 30)
+		u.btns[b.id] = child("BUTTON", b.text, bsPushButton|wsTabStop, b.id, 12+i*106, 364, 98, 30)
 	}
 
 	u.trayAdd()
@@ -347,7 +350,9 @@ func (u *UI) SetStatus(s string) { u.Set(func(u *UI) { u.status = s }) }
 func (u *UI) apply() {
 	u.mu.Lock()
 	gpu, status, pt, prog, busy, ready, details, game := u.gpuText, u.status, u.progText, u.prog, u.busy, u.ready, u.details, u.gameText
+	vodka := u.vodkaText
 	u.mu.Unlock()
+	pSetWindowText.Call(uintptr(u.lblVodka), uintptr(unsafe.Pointer(u16(vodka))))
 	pSetWindowText.Call(uintptr(u.lblGame), uintptr(unsafe.Pointer(u16(game))))
 	if details != u.shownDetails { // only on change, so scrolling the box is not reset
 		u.shownDetails = details

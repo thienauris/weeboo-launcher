@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.2"
+const version = "1.0.3"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -41,7 +41,7 @@ func main() {
 	log.Logf("ShaderSync %s starting", version)
 
 	ui := &UI{}
-	app := &App{ui: ui, log: log, env: getEnv, store: R2{}, cfgPath: ConfigPath(dataDir), cfgKey: ConfigKey}
+	app := &App{ui: ui, log: log, env: getEnv, store: R2{}, cfgPath: ConfigPath(dataDir), cfgKey: ConfigKey, getenv: os.Getenv}
 	if testRoot != "" {
 		app.keyPrefix = "_test-"
 		app.cfgKey = Prefix + "_test-config.json"
@@ -55,6 +55,7 @@ func main() {
 		Logf:        log.Logf,
 		GameRunning: RunningGame,
 		Folders:     app.folders,
+		Profile:     app.profile,
 	}
 	app.eng.Report = func(text string) {
 		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
@@ -108,11 +109,14 @@ type App struct {
 	gpuOK     bool
 	keyPrefix string // "_test-" in test mode
 
-	cfgMu   sync.Mutex
-	cfg     Config
-	cfgPath string
-	cfgKey  string
-	scanMu  sync.Mutex
+	cfgMu       sync.Mutex
+	cfg         Config
+	vodka       VodkaInfo
+	vodkaActive bool
+	getenv      func(string) string
+	cfgPath     string
+	cfgKey      string
+	scanMu      sync.Mutex
 }
 
 func (a *App) config() Config {
@@ -125,6 +129,16 @@ func (a *App) config() Config {
 }
 
 func (a *App) folders() []string { return a.config().Folders }
+
+// profile is the Vodka cache when the Vodka profile is on.
+func (a *App) profile() []Source {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if !a.vodkaActive || a.vodka.CacheDir == "" {
+		return nil
+	}
+	return []Source{a.vodka.Source()}
+}
 
 // loadConfig takes the newer of the file next to the exe and the bucket copy.
 func (a *App) loadConfig() {
@@ -181,10 +195,10 @@ func (a *App) saveConfig() {
 	a.log.Logf("settings saved (%s and the cloud)", a.cfgPath)
 }
 
-// applyConfig sets the watched game and the cache key from the settings.
+// applyConfig sets the watched game, the Vodka profile and the cache key from
+// the settings.
 func (a *App) applyConfig() {
 	c := a.config()
-	SetGameExes(c.Exes())
 	env := a.env()
 	var dirs []string
 	if p := env.Expand(c.GamePath); p != "" {
@@ -193,21 +207,89 @@ func (a *App) applyConfig() {
 	if p := env.Expand(c.GameFolder); p != "" {
 		dirs = append(dirs, p)
 	}
-	vodka, from := VodkaVersion(dirs...)
-	key := a.keyPrefix + CacheKeyVodka(a.gpu, vodka)
+	v := FindVodka(env, a.getenv, dirs)
+	if c.VodkaCacheBeside {
+		v.UseBeside()
+	}
+	active := !c.VodkaOff && (v.Exe != "" || c.VodkaSeen || strings.TrimSpace(a.getenv("LARP_CACHE_DIR")) != "")
+	exes := c.Exes()
+	if active && !containsFold(exes, "vodka.exe") {
+		exes = append(exes, "vodka.exe") // the game process, also when the launcher was picked
+	}
+	SetGameExes(exes)
+	a.cfgMu.Lock()
+	a.vodka, a.vodkaActive = v, active
+	save := v.Exe != "" && !a.cfg.VodkaSeen
+	if save {
+		a.cfg.VodkaSeen = true
+	}
+	if v.CacheHow == BesideHow && !a.cfg.VodkaCacheBeside {
+		a.cfg.VodkaCacheBeside = true
+		save = true
+	}
+	a.cfgMu.Unlock()
+
+	key := a.keyPrefix + CacheKeyVodka(a.gpu, v.Version)
 	a.eng.SetKey(key)
 	game := "Game: " + strings.Join(GameExes(), ", ")
-	if vodka != "" {
-		game += "  |  Vodka " + vodka
-		a.log.Logf("Vodka %s (from %s)", vodka, from)
-	} else if len(dirs) > 0 {
+	if v.Version != "" {
+		game += "  |  Vodka " + v.Version
+		a.log.Logf("Vodka %s (from %s)", v.Version, v.VersionFrom)
+	} else if active {
 		game += "  |  Vodka version not found"
 	}
 	a.log.Logf("cache key %s, watching %v", key, GameExes())
-	for _, s := range AllSources(env, c.Folders) {
+	var more []Source
+	if active {
+		more = append(more, v.Source())
+		a.log.Logf("Vodka profile on: exe %q, cache %s (%s), data %s (not backed up unless ticked)", v.Exe, v.CacheDir, v.CacheHow, v.DataDir)
+	}
+	for _, s := range AllSources(env, c.Folders, more...) {
 		a.log.Logf("cache folder %-30s %s", s.Token, s.Dir)
 	}
-	a.ui.Set(func(u *UI) { u.gameText = game })
+	a.ui.Set(func(u *UI) { u.gameText, u.vodkaText = game, vodkaLine(v, active, c.VodkaOff, "measuring...") })
+	if active {
+		go a.measureVodka()
+	}
+	if save {
+		a.saveConfig()
+	}
+}
+
+// measureVodka shows the Vodka cache's current size in the window.
+func (a *App) measureVodka() {
+	a.cfgMu.Lock()
+	v, active := a.vodka, a.vodkaActive
+	a.cfgMu.Unlock()
+	if !active {
+		return
+	}
+	size := "not created yet"
+	if dirExists(v.CacheDir) {
+		m := measure(v.CacheDir)
+		size = fmt.Sprintf("%s, %d files", humanBytes(m.Size), m.Files)
+	}
+	a.ui.Set(func(u *UI) { u.vodkaText = vodkaLine(v, true, false, size) })
+}
+
+// vodkaLine is the window's Vodka line, so the owner can check the cache path.
+func vodkaLine(v VodkaInfo, active, off bool, size string) string {
+	switch {
+	case off:
+		return "Vodka profile: off (Game... to turn it on)"
+	case !active:
+		return "Vodka: not found. Pick vodka.exe with Game... to back up its shader cache."
+	}
+	return fmt.Sprintf("Vodka cache: %s  |  %s  |  %s", v.CacheDir, size, v.CacheHow)
+}
+
+func containsFold(list []string, s string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, s) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) command(id int) {
@@ -231,6 +313,7 @@ func (a *App) command(id int) {
 const (
 	idGamePick     = 301
 	idGameDefaults = 302
+	idGameVodka    = 303
 	idGameRunning  = 400
 )
 
@@ -255,6 +338,7 @@ func (a *App) gameMenu() {
 		{ID: idGamePick, Text: "Pick the game exe..."},
 		{Text: "Choose from running programs", Sub: running},
 		{},
+		{ID: idGameVodka, Text: vodkaToggleText(a.config().VodkaOff)},
 		{ID: idGameDefaults, Text: "Use the GTA V defaults"},
 	})
 	env := a.env()
@@ -266,6 +350,20 @@ func (a *App) gameMenu() {
 		}
 	case cmd == idGameDefaults:
 		a.setGame("", "")
+	case cmd == idGameVodka:
+		a.cfgMu.Lock()
+		a.cfg.VodkaOff = !a.cfg.VodkaOff
+		off := a.cfg.VodkaOff
+		a.cfgMu.Unlock()
+		go func() {
+			a.applyConfig()
+			a.saveConfig()
+			if off {
+				a.ui.SetStatus("Vodka profile off: the Vodka cache is no longer backed up.")
+			} else {
+				a.ui.SetStatus("Vodka profile on: the Vodka cache is backed up with the driver cache.")
+			}
+		}()
 	case cmd >= idGameRunning && cmd < idGameRunning+len(apps):
 		p := apps[cmd-idGameRunning]
 		path := p.Path
@@ -274,6 +372,13 @@ func (a *App) gameMenu() {
 		}
 		a.setGame(path, p.Name)
 	}
+}
+
+func vodkaToggleText(off bool) string {
+	if off {
+		return "Turn the Vodka profile on"
+	}
+	return "Turn the Vodka profile off"
 }
 
 func (a *App) setGame(portablePath, exe string) {
@@ -310,9 +415,21 @@ func (a *App) scan() {
 	for _, f := range c.Folders {
 		ticked[strings.ToLower(f)] = true
 	}
+	a.cfgMu.Lock()
+	v, active := a.vodka, a.vodkaActive
+	a.cfgMu.Unlock()
 	var rows []FindRow
 	listed := map[string]bool{}
+	if active && v.DataDir != "" && dirExists(v.DataDir) { // offered, never ticked by default
+		m := measure(v.DataDir)
+		m.Portable, m.Reason = env.Portable(v.DataDir), "vodka data"
+		rows = append(rows, FindRow{Candidate: m, Checked: ticked[strings.ToLower(m.Portable)]})
+		listed[strings.ToLower(m.Portable)] = true
+	}
 	for _, cd := range cands {
+		if active && v.CacheDir != "" && insideDir(cd.Dir, v.CacheDir) {
+			continue // already backed up by the Vodka profile
+		}
 		rows = append(rows, FindRow{Candidate: cd, Checked: ticked[strings.ToLower(cd.Portable)]})
 		listed[strings.ToLower(cd.Portable)] = true
 	}
@@ -324,6 +441,9 @@ func (a *App) scan() {
 	where := "Scanned %LOCALAPPDATA%, %APPDATA%, LocalLow, Documents, Saved Games and ProgramData"
 	if game != "" {
 		where += " and " + game
+	}
+	if active {
+		where = "Vodka cache " + v.CacheDir + " is always included. " + where
 	}
 	status := fmt.Sprintf("%s in %.0f s: %d folders, newest first. Tick the ones that hold the game's or Vodka's shader cache, then Save. NVIDIA DXCache/GLCache, D3DSCache and Steam shadercache are always included.",
 		where, time.Since(start).Seconds(), len(rows))
@@ -372,6 +492,7 @@ func (a *App) findCommand(id int, rows []FindRow) {
 func (a *App) run(what string, fn func() (string, error), notify bool) (string, error) {
 	a.ui.Set(func(u *UI) { u.busy, u.status, u.prog, u.progText = true, what+" in progress...", 0, "" })
 	msg, err := fn()
+	go a.measureVodka() // a restore may have just created it
 	a.ui.Set(func(u *UI) {
 		u.busy, u.prog, u.progText = false, 0, ""
 		var gr *GameRunningError

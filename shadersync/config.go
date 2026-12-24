@@ -22,6 +22,14 @@ type Config struct {
 	Folders []string `json:"folders"`
 	// GameExes are the process names to watch, lower case. Empty means DefaultGameExes.
 	GameExes []string `json:"gameExes,omitempty"`
+	// VodkaOff turns the built-in Vodka profile off; VodkaSeen remembers that a
+	// Vodka install was found, so the next rental restores its cache even before
+	// vodka.exe is found there.
+	VodkaOff  bool `json:"vodkaOff,omitempty"`
+	VodkaSeen bool `json:"vodkaSeen,omitempty"`
+	// VodkaCacheBeside remembers that the cache sat in a "cache" folder beside
+	// vodka.exe, so a fresh install elsewhere gets it restored there too.
+	VodkaCacheBeside bool `json:"vodkaCacheBeside,omitempty"`
 	// GamePath is the exe the owner picked, GameFolder the folder picked in "Find caches".
 	// Both are portable and used to find the Vodka version.
 	GamePath   string `json:"gamePath,omitempty"`
@@ -156,11 +164,18 @@ func ExtraToken(portable string) string {
 
 // AllSources is the built-in folders plus the ticked ones. A ticked folder that
 // is already built in, or that this machine cannot place, is left out.
-func AllSources(e Env, folders []string) []Source {
+// more (the Vodka cache) come right after the built-in folders.
+func AllSources(e Env, folders []string, more ...Source) []Source {
 	s := Sources(e)
 	seen := map[string]bool{}
 	for _, x := range s {
 		seen[strings.ToLower(filepath.Clean(x.Dir))] = true
+	}
+	for _, x := range more {
+		if k := strings.ToLower(filepath.Clean(x.Dir)); x.Dir != "" && !seen[k] {
+			seen[k] = true
+			s = append(s, x)
+		}
 	}
 	for _, f := range folders {
 		dir := e.Expand(f)

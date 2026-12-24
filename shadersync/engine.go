@@ -38,6 +38,8 @@ type Engine struct {
 	Report func(string)
 	// Folders returns the ticked extra folders (portable paths); nil means none.
 	Folders func() []string
+	// Profile returns built-in profile folders, such as the Vodka cache.
+	Profile func() []Source
 
 	mu    sync.Mutex
 	state state
@@ -261,7 +263,11 @@ func (e *Engine) sources() []Source {
 	if e.Folders != nil {
 		f = e.Folders()
 	}
-	return AllSources(e.Env(), f)
+	var more []Source
+	if e.Profile != nil {
+		more = e.Profile()
+	}
+	return AllSources(e.Env(), f, more...)
 }
 
 // scanAll is Scan without the same file twice when ticked folders overlap.
