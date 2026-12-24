@@ -296,3 +296,17 @@ func (s *Session) Played() time.Duration { return s.last.Sub(s.start) }
 
 // LastSeen is when a game process was last seen.
 func (s *Session) LastSeen() time.Time { return s.last }
+
+// launcherNames are the Vodka launcher's exe names (Tauri app "VODKA").
+var launcherNames = []string{"vodka-launcher.exe", "vodka launcher.exe"}
+
+// LauncherRunning reports a running Vodka launcher, which keeps its settings
+// in memory and would write over restored ones.
+func LauncherRunning(ps []proc) (string, bool) {
+	for _, p := range ps {
+		if containsFold(launcherNames, p.name) {
+			return p.name, true
+		}
+	}
+	return "", false
+}

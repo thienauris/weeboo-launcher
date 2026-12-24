@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.6"
+const version = "1.0.7"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -56,7 +56,12 @@ func main() {
 		GameRunning: app.gameRunning,
 		Folders:     app.folders,
 		Profile:     app.profile,
+		SettingsKey: Prefix + app.keyPrefix + "vodka-settings.json",
+		LauncherRunning: func() (string, bool) {
+			return LauncherRunning(processes())
+		},
 	}
+	app.eng.VodkaSettings = app.settingsTarget
 	app.eng.Report = func(text string) {
 		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
 		ui.Set(func(u *UI) { u.details = text })
@@ -148,6 +153,35 @@ func (a *App) profile() []Source {
 		return nil
 	}
 	return []Source{a.vodka.Source(bigSize(a.vodka.CacheDir) < VodkaBigLimit)}
+}
+
+// settingsTarget is where the Vodka launcher keeps its settings here.
+func (a *App) settingsTarget() (SettingsTarget, bool) {
+	a.cfgMu.Lock()
+	v, active := a.vodka, a.vodkaActive
+	a.cfgMu.Unlock()
+	if !active {
+		return SettingsTarget{}, false
+	}
+	cfg := v.LauncherConfig
+	if cfg == "" {
+		env := a.env()
+		if env.AppData == "" {
+			return SettingsTarget{}, false
+		}
+		cfg = filepath.Join(env.AppData, VodkaAppID, "launcher-config.json")
+	}
+	return SettingsTarget{Config: cfg, DataDir: v.DataDir, CacheDir: v.CacheDir}, true
+}
+
+// restore restores the Vodka settings and the cache, then reads the restored
+// launcher settings again (game folder, data folder).
+func (a *App) restore() (string, error) {
+	msg, err := a.eng.Restore()
+	if a.eng.SettingsChanged() {
+		a.applyConfig()
+	}
+	return msg, err
 }
 
 // bigSize is the size of the cache's dstorage folder (VodkaBigSubs).
@@ -409,7 +443,7 @@ func containsFold(list []string, s string) bool {
 func (a *App) command(id int) {
 	switch id {
 	case idRestore:
-		go a.run("Restore", a.eng.Restore, true)
+		go a.run("Restore", a.restore, true)
 	case idBackup:
 		go a.backup("Back up now pressed", true)
 	case idLog:
@@ -685,7 +719,7 @@ func (a *App) startup() {
 		a.ui.SetStatus("Close the game first, then Restore. " + exe + " was already running, so the cache was not restored. It will be backed up after the game exits.")
 		a.log.Logf("%s already running at start: restore skipped", exe)
 	} else {
-		a.run("Restore", a.eng.Restore, true)
+		a.run("Restore", a.restore, true)
 	}
 	a.watch()
 }

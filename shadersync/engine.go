@@ -76,6 +76,12 @@ type Engine struct {
 	Folders func() []string
 	// Profile returns built-in profile folders, such as the Vodka cache.
 	Profile func() []Source
+	// VodkaSettings says where the Vodka launcher's settings live; false when
+	// the Vodka profile is off. SettingsKey is their object in the bucket.
+	VodkaSettings   func() (SettingsTarget, bool)
+	SettingsKey     string
+	LauncherRunning func() (string, bool)
+	settingsChanged bool
 
 	mu    sync.Mutex
 	jobMu sync.Mutex
@@ -188,6 +194,20 @@ func (e *Engine) Restore() (string, error) {
 	if exe, running := e.GameRunning(); running {
 		return "", &GameRunningError{exe, "Close the game first, then Restore"}
 	}
+	e.settingsChanged = false
+	note := e.RestoreSettings()
+	msg, err := e.restoreCache()
+	if note != "" {
+		if err != nil {
+			e.Logf("%s", note)
+		} else {
+			msg += " " + note
+		}
+	}
+	return msg, err
+}
+
+func (e *Engine) restoreCache() (string, error) {
 	versions, err := e.Versions()
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
@@ -266,6 +286,7 @@ func (e *Engine) Backup(force bool) (string, error) {
 	if exe, running := e.GameRunning(); running {
 		return "", &GameRunningError{exe, "Close the game first, then Back up, so the driver finishes writing its cache"}
 	}
+	e.BackupSettings(force)
 	srcs := e.sources()
 	files := scanAll(srcs, e.Logf)
 	e.report(Summary(srcs, files, nil))

@@ -213,3 +213,32 @@ func TestR2DeleteBackups(t *testing.T) {
 		t.Logf("deleted %s (%s)", k, humanBytes(objs[0].Size))
 	}
 }
+
+// TestR2Settings sends the Vodka settings through the real bucket under a test key.
+func TestR2Settings(t *testing.T) {
+	if os.Getenv("SHADERSYNC_R2") == "" {
+		t.Skip("set SHADERSYNC_R2=1 to use the real bucket")
+	}
+	store := R2{}
+	key := fmt.Sprintf("%s_test-%d-vodka-settings.json", Prefix, time.Now().UnixNano())
+	t.Cleanup(func() { store.Del(key) })
+	ra, rb := t.TempDir(), t.TempDir()
+	a, b := vodkaPC(t, ra), vodkaPC(t, rb)
+	write(t, a.Config, `{"paths":{"dataDir":`+js(a.DataDir)+`},"launch":{"console":"series-x"}}`)
+	write(t, filepath.Join(a.DataDir, VodkaTitleDir, "settings.ini"), "taa = 0\n")
+	ea := settingsEngine(t, store, ra, a)
+	ea.SettingsKey = key
+	if msg := ea.RestoreSettings(); msg != "" {
+		t.Fatal(msg)
+	}
+	ea.BackupSettings(false)
+	os.RemoveAll(ra) // another PC: the last PC's folders do not exist here
+	eb := settingsEngine(t, store, rb, b)
+	eb.SettingsKey = key
+	if msg := eb.RestoreSettings(); msg != "Vodka settings restored." {
+		t.Fatal(msg)
+	}
+	if read(t, filepath.Join(b.DataDir, VodkaTitleDir, "settings.ini")) != "taa = 0\n" || !strings.Contains(read(t, b.Config), "series-x") {
+		t.Fatal("not restored")
+	}
+}
