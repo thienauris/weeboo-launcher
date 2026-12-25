@@ -1,0 +1,37 @@
+{
+  "RT_GROUP_ICON": {
+    "APP": {
+      "0000": ["icon256.png", "icon64.png", "icon48.png", "icon32.png", "icon24.png", "icon20.png", "icon16.png"]
+    }
+  },
+  "RT_MANIFEST": {
+    "#1": {
+      "0409": {
+        "identity": {"name": "ShaderSync", "version": "1.0.10.0"},
+        "description": "ShaderSync",
+        "minimum-os": "win10",
+        "execution-level": "as invoker",
+        "dpi-awareness": "system",
+        "use-common-controls-v6": true
+      }
+    }
+  },
+  "RT_VERSION": {
+    "#1": {
+      "0000": {
+        "fixed": {"file_version": "1.0.10.0", "product_version": "1.0.10.0"},
+        "info": {
+          "0409": {
+            "CompanyName": "Weeboo Launcher",
+            "FileDescription": "ShaderSync - saves and restores GPU shader caches",
+            "FileVersion": "1.0.10",
+            "ProductName": "ShaderSync",
+            "ProductVersion": "1.0.10",
+            "OriginalFilename": "ShaderSync.exe",
+            "LegalCopyright": "Icon: mdi:cloud-sync (Material Design Icons, Apache-2.0) via Iconify"
+          }
+        }
+      }
+    }
+  }
+}
