@@ -288,7 +288,7 @@ func TestCacheUnchangedByContent(t *testing.T) {
 	if msg, err := eb.Backup(false); err != nil || !strings.HasPrefix(msg, "Backed up") {
 		t.Fatal(msg, err)
 	}
-	if p := eb.Parts()["Shader cache"]; !strings.Contains(p.Upload, "uploaded 1 files") {
+	if p := eb.Parts()["Shader cache"]; !strings.Contains(p.Upload, "uploaded 1 file") {
 		t.Fatalf("status: %+v", p)
 	}
 }

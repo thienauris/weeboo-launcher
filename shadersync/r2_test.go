@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -289,5 +290,66 @@ func TestR2Saves(t *testing.T) {
 	writeAt(t, filepath.Join(sc, `0009000000000001\SARC0000\data`), "newer", t0.Add(time.Hour))
 	if msg := ec.RestoreSaves(); msg != "Local saves are newer than the cloud copy; kept local." {
 		t.Fatal(msg)
+	}
+}
+
+// TestR2Bench measures single-stream against parallel transfer speed with a
+// random test object, then deletes it. Run: SHADERSYNC_R2=1 SHADERSYNC_BENCH=512 (MB).
+func TestR2Bench(t *testing.T) {
+	mb, _ := strconv.Atoi(os.Getenv("SHADERSYNC_BENCH"))
+	if os.Getenv("SHADERSYNC_R2") == "" || mb <= 0 {
+		t.Skip("set SHADERSYNC_R2=1 and SHADERSYNC_BENCH=<MB>")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src.bin")
+	f, _ := os.Create(src)
+	io.CopyN(f, rand.Reader, int64(mb)<<20)
+	f.Close()
+	size := int64(mb) << 20
+	key := fmt.Sprintf("%s_test-bench-%d.bin", Prefix, time.Now().UnixNano())
+	t.Cleanup(func() {
+		R2{}.Del(key)
+		if objs, _ := (R2{}).List(Prefix + "_test-bench"); len(objs) != 0 {
+			t.Errorf("left: %v", objs)
+		}
+		uploads, _ := (R2{}).ListUploads(Prefix + "_test-bench")
+		for _, u := range uploads {
+			R2{}.AbortUpload(u.Key, u.ID)
+		}
+	})
+	defer func(p int, h *http.Client) { ParallelParts = p; r2HTTP = h }(ParallelParts, r2HTTP)
+	rate := func(d time.Duration) string {
+		return fmt.Sprintf("%.1f MB/s (%.1f s)", float64(size)/(1<<20)/d.Seconds(), d.Seconds())
+	}
+	for _, n := range []int{1, 8} {
+		ParallelParts = n
+		start := time.Now()
+		if err := (R2{}).Put(key, src, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("upload   %2d parts in flight (64 MB parts): %s", n, rate(time.Since(start)))
+	}
+	dst := filepath.Join(dir, "dst.bin")
+	start := time.Now()
+	if err := (R2{}).GetSingle(key, dst, size, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("download single stream:                  %s", rate(time.Since(start)))
+	for _, c := range []struct {
+		n     int
+		http2 bool
+	}{{8, false}, {12, false}, {16, false}, {12, true}} {
+		ParallelParts = c.n
+		r2HTTP = &http.Client{Transport: r2Transport(!c.http2), CheckRedirect: r2HTTP.CheckRedirect}
+		start := time.Now()
+		if err := (R2{}).Get(key, dst, size, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("download %2d ranges in flight (32 MB, http2 %v): %s", c.n, c.http2, rate(time.Since(start)))
+	}
+	a, _ := fileSHA256(src)
+	b, _ := fileSHA256(dst)
+	if a != b {
+		t.Fatal("downloaded file differs")
 	}
 }

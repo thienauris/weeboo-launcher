@@ -17,7 +17,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const version = "1.0.9"
+const version = "1.0.10"
 
 func init() { runtime.LockOSThread() } // the window lives on the main thread
 
@@ -70,11 +70,16 @@ func main() {
 		log.Logf("%s", strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\r\n    "))
 		ui.Set(func(u *UI) { u.details = text })
 	}
+	var meter Meter
+	var meterMu sync.Mutex
 	app.eng.Progress = func(phase string, done, total int64) {
+		meterMu.Lock()
+		text := meter.Text(phase, done, total, time.Now())
+		meterMu.Unlock()
 		ui.Set(func(u *UI) {
 			if total > 0 {
 				u.prog = int(done * 1000 / total)
-				u.progText = fmt.Sprintf("%s: %s of %s (%d%%)", phase, humanBytes(done), humanBytes(total), done*100/total)
+				u.progText = text
 			} else {
 				u.progText = phase + "..."
 			}

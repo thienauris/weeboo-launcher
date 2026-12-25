@@ -290,7 +290,9 @@ func (e *Engine) RestoreSettings() string {
 		}
 		cfg = merged
 	}
-	if s.SettingsINI != "" {
+	if s.SettingsINI == "" {
+		e.Logf("the cloud copy has no settings.ini: the PC that uploaded it had none (Vodka writes it only after a setting is changed)")
+	} else {
 		p := settingsINI(cfg, t.DataDir)
 		if p == "" {
 			e.Logf("settings.ini not restored: Vodka's data folder is unknown")
@@ -309,7 +311,7 @@ func (e *Engine) RestoreSettings() string {
 		e.partRestore("Settings", "already in place")
 		return ""
 	}
-	e.partRestore("Settings", fmt.Sprintf("restored %d files", len(changed)))
+	e.partRestore("Settings", "restored "+nFiles(len(changed)))
 	e.Logf("Vodka settings restored from %s (this PC's folders kept): %s", s.Saved, strings.Join(changed, ", "))
 	return "Vodka settings restored."
 }
@@ -373,7 +375,7 @@ func (e *Engine) BackupSettings(force bool) string {
 	st.Restored, st.Uploaded = true, s.sum()
 	e.saveSettingsState(st)
 	e.Logf("Vodka settings uploaded, changed: %s", strings.Join(what, ", "))
-	e.partUpload("Settings", fmt.Sprintf("uploaded %d files", len(what)))
+	e.partUpload("Settings", "uploaded "+nFiles(len(what)))
 	return "Vodka settings uploaded."
 }
 

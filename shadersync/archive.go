@@ -11,10 +11,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -208,6 +210,34 @@ func setCreated(path string, ft int64) error {
 	return windows.SetFileTime(h, &c, nil, nil)
 }
 
+// ForceDeflate packs every entry with Deflate, as ShaderSync 1.0.9 did (benchmarks).
+var ForceDeflate = false
+
+// sampleSize is how much of a file is test-compressed to choose the method.
+const sampleSize = 64 << 10
+
+// method picks Deflate when a sample of the file shrinks by at least 10%,
+// else Store. Driver caches are mostly compressed already (the owner's 8.05 GB
+// packed to 7.99 GB), and stored entries unpack at disk speed. Both methods
+// are plain zip, so every ShaderSync version reads the archive.
+func method(sample []byte) uint16 {
+	if ForceDeflate || len(sample) < 512 {
+		return zip.Deflate
+	}
+	var c countWriter
+	w, _ := flate.NewWriter(&c, flate.BestSpeed)
+	w.Write(sample)
+	w.Close()
+	if c.n*10 < int64(len(sample))*9 {
+		return zip.Deflate
+	}
+	return zip.Store
+}
+
+type countWriter struct{ n int64 }
+
+func (c *countWriter) Write(b []byte) (int, error) { c.n += int64(len(b)); return len(b), nil }
+
 // addFile returns the content's SHA-256, skip != nil when the file could not
 // be read (the zip is still fine), err != nil when the zip itself is broken.
 func addFile(z *zip.Writer, f FileRef) (sum string, skip, err error) {
@@ -223,6 +253,7 @@ func addFile(z *zip.Writer, f FileRef) (sum string, skip, err error) {
 		if e != nil {
 			return "", e, nil
 		}
+		hdr.Method = method(b[:min(len(b), sampleSize)])
 		w, err := z.CreateHeader(hdr)
 		if err != nil {
 			return "", nil, err
@@ -231,33 +262,89 @@ func addFile(z *zip.Writer, f FileRef) (sum string, skip, err error) {
 		_, err = io.Copy(w, bytes.NewReader(b))
 		return hex.EncodeToString(h.Sum(nil)), nil, err
 	}
+	head := make([]byte, sampleSize)
+	n, e := io.ReadFull(in, head)
+	if e != nil && e != io.ErrUnexpectedEOF {
+		return "", e, nil
+	}
+	head = head[:n]
+	hdr.Method = method(head)
 	w, err := z.CreateHeader(hdr)
 	if err != nil {
 		return "", nil, err
 	}
-	if _, e := io.Copy(io.MultiWriter(w, h), in); e != nil {
+	if _, e := io.Copy(io.MultiWriter(w, h), io.MultiReader(bytes.NewReader(head), in)); e != nil {
 		return "", nil, fmt.Errorf("read %s while packing: %w", f.Abs, e)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil, nil
 }
 
-// VerifyZip reads every entry; archive/zip checks each CRC-32 at the end.
+// ZipWorkers is how many entries are read or written at once; 0 picks one
+// from the number of CPUs.
+var ZipWorkers = 0
+
+func zipWorkers() int {
+	if ZipWorkers > 0 {
+		return ZipWorkers
+	}
+	return min(max(runtime.NumCPU()*2, 4), 16)
+}
+
+// eachEntry runs fn on every entry with zipWorkers goroutines and stops at
+// the first error.
+func eachEntry(files []*zip.File, fn func(f *zip.File) error) error {
+	jobs := make(chan *zip.File)
+	var once sync.Once
+	var first error
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for w := 0; w < zipWorkers(); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for f := range jobs {
+				if err := fn(f); err != nil {
+					once.Do(func() { first = err; close(stop) })
+				}
+			}
+		}()
+	}
+feed:
+	for _, f := range files {
+		select {
+		case jobs <- f:
+		case <-stop:
+			break feed
+		}
+	}
+	close(jobs)
+	wg.Wait()
+	return first
+}
+
+// VerifyZip reads every entry, several at once; archive/zip checks each CRC-32 at the end.
 func VerifyZip(path string) (entries int, err error) {
 	r, err := zip.OpenReader(path)
 	if err != nil {
 		return 0, err
 	}
 	defer r.Close()
-	for _, f := range r.File {
+	err = eachEntry(r.File, func(f *zip.File) error {
 		rc, err := f.Open()
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", f.Name, err)
+			return fmt.Errorf("%s: %w", f.Name, err)
 		}
 		_, err = io.Copy(io.Discard, rc)
 		rc.Close()
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", f.Name, err)
+			return fmt.Errorf("%s: %w", f.Name, err)
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	for _, f := range r.File {
 		if !strings.HasPrefix(f.Name, MetaToken+"/") {
 			entries++
 		}
@@ -281,10 +368,18 @@ func safeRel(p string) string {
 // ExtractResult counts what Extract did.
 type ExtractResult struct{ Restored, Skipped int }
 
-// Extract writes each entry into the folder of its token. Every file is written
-// to a temporary name first and then swapped in, so an existing cache file is
-// only replaced by a complete copy. Files in use are skipped and logged. Nothing
-// is ever deleted.
+// ErrDamaged means an entry failed its CRC-32 or could not be decompressed.
+var ErrDamaged = errors.New("the archive is damaged, nothing was changed")
+
+// writeErr marks an error writing the destination, not reading the archive.
+type writeErr struct{ error }
+
+// Extract writes each entry into the folder of its token, in one pass and
+// several entries at once: every entry goes to a temporary file next to its
+// destination (archive/zip checks its CRC-32 at the end), and only when the
+// whole archive read back intact are the files swapped in. A damaged archive
+// therefore changes nothing. Files in use are skipped and logged. Nothing is
+// ever deleted.
 func Extract(path string, targets map[string]string, progress func(done, total int64), logf func(string, ...any)) (ExtractResult, error) {
 	var res ExtractResult
 	r, err := zip.OpenReader(path)
@@ -292,92 +387,145 @@ func Extract(path string, targets map[string]string, progress func(done, total i
 		return res, err
 	}
 	defer r.Close()
-	var total, done int64
+	var total int64
 	for _, f := range r.File {
 		total += int64(f.UncompressedSize64)
 	}
+	report := throttle(progress)
+	var done atomic.Int64
+	var mu sync.Mutex // guards the maps and counters below
 	missing := map[string]bool{}
 	var created map[string]int64
+	staged := map[string]string{} // zip name -> destination (its temporary file is written)
+	var work []*zip.File
 	for _, f := range r.File {
-		if f.Name == MetaCreated {
+		switch {
+		case f.Name == MetaCreated:
 			created = readMeta(f)
+		case strings.HasPrefix(f.Name, MetaToken+"/"), strings.HasSuffix(f.Name, "/"):
+		default:
+			work = append(work, f)
 		}
 	}
-	restored := map[string]string{} // zip name -> file written
-	for _, f := range r.File {
-		if strings.HasPrefix(f.Name, MetaToken+"/") {
-			continue
-		}
-		done += int64(f.UncompressedSize64)
-		if strings.HasSuffix(f.Name, "/") {
-			continue
-		}
+	err = eachEntry(work, func(f *zip.File) error {
+		defer func() { report(done.Add(int64(f.UncompressedSize64)), total) }()
 		token, rel, ok := strings.Cut(f.Name, "/")
 		dir := targets[token]
 		rel = safeRel(rel)
-		if !ok || rel == "" {
-			logf("skip bad entry %q", f.Name)
+		skip := func(format string, a ...any) {
+			mu.Lock()
 			res.Skipped++
-			continue
+			mu.Unlock()
+			logf(format, a...)
+		}
+		if !ok || rel == "" {
+			skip("skip bad entry %q", f.Name)
+			return nil
 		}
 		if dir == "" {
-			if !missing[token] {
+			mu.Lock()
+			first := !missing[token]
+			missing[token] = true
+			res.Skipped++
+			mu.Unlock()
+			if first {
 				logf("skip %s: that folder does not exist on this machine", token)
-				missing[token] = true
 			}
-			res.Skipped++
-			continue
+			return nil
 		}
-		if err := extractOne(f, filepath.Join(dir, rel)); err != nil {
-			logf("skip %s: %v", filepath.Join(dir, rel), err)
-			res.Skipped++
-		} else {
-			res.Restored++
-			restored[f.Name] = filepath.Join(dir, rel)
-		}
-		if progress != nil {
-			progress(done, total)
-		}
-	}
-	for name, path := range restored {
-		if ft := created[name]; ft > 0 {
-			if err := setCreated(path, ft); err != nil {
-				logf("could not set the creation time of %s: %v", path, err)
+		dest := filepath.Join(dir, rel)
+		if err := stageOne(f, dest); err != nil {
+			var we writeErr
+			if errors.As(err, &we) {
+				skip("skip %s: %v", dest, err)
+				return nil
 			}
+			return fmt.Errorf("%s: %w", f.Name, err)
 		}
+		mu.Lock()
+		staged[f.Name] = dest
+		mu.Unlock()
+		return nil
+	})
+	if err != nil {
+		for _, dest := range staged {
+			os.Remove(dest + tmpSuffix)
+		}
+		logf("restore stopped, nothing was changed: %v", err)
+		return ExtractResult{}, fmt.Errorf("%w (%v)", ErrDamaged, err)
 	}
+	type item struct{ name, dest string }
+	items := make(chan item)
+	var wg sync.WaitGroup
+	for w := 0; w < zipWorkers(); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range items {
+				if err := replaceFile(it.dest+tmpSuffix, it.dest); err != nil {
+					os.Remove(it.dest + tmpSuffix)
+					logf("skip %s: %v", it.dest, err)
+					mu.Lock()
+					res.Skipped++
+					mu.Unlock()
+					continue
+				}
+				if ft := created[it.name]; ft > 0 {
+					if err := setCreated(it.dest, ft); err != nil {
+						logf("could not set the creation time of %s: %v", it.dest, err)
+					}
+				}
+				mu.Lock()
+				res.Restored++
+				mu.Unlock()
+			}
+		}()
+	}
+	for name, dest := range staged {
+		items <- item{name, dest}
+	}
+	close(items)
+	wg.Wait()
 	return res, nil
 }
 
-func extractOne(f *zip.File, dest string) error {
+// stageOne writes an entry to dest+tmpSuffix with the entry's modified time.
+// Errors writing are writeErr; anything else is a damaged entry.
+func stageOne(f *zip.File, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
+		return writeErr{err}
 	}
 	tmp := dest + tmpSuffix
-	err := func() error {
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		defer rc.Close()
-		out, err := os.Create(tmp)
-		if err != nil {
-			return err
-		}
-		if _, err := io.Copy(out, rc); err != nil { // CRC is checked at EOF
-			out.Close()
-			return err
-		}
-		return out.Close()
-	}()
-	if err == nil {
-		os.Chtimes(tmp, f.Modified, f.Modified)
-		err = replaceFile(tmp, dest)
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	out, err := os.Create(tmp)
+	if err != nil {
+		return writeErr{err}
+	}
+	_, err = io.Copy(&errWriter{out}, rc) // CRC is checked at EOF
+	if cerr := out.Close(); err == nil && cerr != nil {
+		err = writeErr{cerr}
 	}
 	if err != nil {
 		os.Remove(tmp)
+		return err
 	}
-	return err
+	os.Chtimes(tmp, f.Modified, f.Modified)
+	return nil
+}
+
+// errWriter tags write errors so they are not taken for a damaged archive.
+type errWriter struct{ w io.Writer }
+
+func (e *errWriter) Write(b []byte) (int, error) {
+	n, err := e.w.Write(b)
+	if err != nil {
+		err = writeErr{err}
+	}
+	return n, err
 }
 
 // BackupSemantics lets openShared fall back to FILE_FLAG_BACKUP_SEMANTICS with

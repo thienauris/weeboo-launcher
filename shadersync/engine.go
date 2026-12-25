@@ -155,6 +155,26 @@ func (e *Engine) familyVersions() ([]Version, error) {
 	return v, nil
 }
 
+// allVersions lists every backup for this GPU and driver, newest first: this
+// key's and, with a fallback, those of every key below it (gpu/driver and
+// gpu/driver/vodka-*). The Vodka version is read differently on some PCs
+// (0.9.1 on one rental, 0.9.2 on another), so a newer cache can sit under
+// another key; the driver cache only needs the GPU and driver to match, and
+// Vodka checks its own entries.
+func (e *Engine) allVersions() ([]Version, error) {
+	own, err := e.Versions()
+	if err != nil || e.Fallback == "" {
+		return own, err
+	}
+	fam, err := e.familyVersions()
+	if err != nil {
+		return nil, err
+	}
+	all := append(own, fam...)
+	SortVersions(all)
+	return all, nil
+}
+
 // inFamily reports whether cache key k is the fallback key or below it, and not this key.
 func (e *Engine) inFamily(k string) bool {
 	return e.Fallback != "" && k != e.Key && (k == e.Fallback || strings.HasPrefix(k, e.Fallback+"/"))
@@ -227,20 +247,13 @@ func joinNotes(msg string, notes []string, err error) (string, error) {
 }
 
 func (e *Engine) restoreCache() (string, error) {
-	versions, err := e.Versions()
+	versions, err := e.allVersions()
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
 	}
-	if len(versions) == 0 && e.Fallback != "" {
-		// a backup of the same GPU and driver under another key: made before the
-		// Vodka version could be read, or by another Vodka version. The driver
-		// cache matches; Vodka checks its own entries.
-		if versions, err = e.familyVersions(); err != nil {
-			return "", fmt.Errorf("cannot reach the cloud: %w", err)
-		}
-		if len(versions) > 0 {
-			from, _, _, _ := ParseObjectKey(versions[0].Key)
-			e.Logf("key migration: no backup for %s yet, restoring the one for %s. The next backup is stored under the new key and replaces it (expected once).", e.Key, from)
+	if len(versions) > 0 {
+		if from, _, _, _ := ParseObjectKey(versions[0].Key); from != e.Key {
+			e.Logf("the newest cache for this GPU and driver is under %s (%s), not %s: restoring it. The next backup is stored under %s and replaces it.", from, stampText(versions[0].Stamp), e.Key, e.Key)
 		}
 	}
 	if len(versions) == 0 {
@@ -266,27 +279,28 @@ func (e *Engine) restoreOne(v Version) (string, error) {
 	}
 	defer cleanup()
 	e.Logf("downloading %s (%s)", v.Key, humanBytes(v.Size))
+	t0 := time.Now()
 	if err := e.Store.Get(v.Key, zipPath, v.Size, func(d, t int64) { e.progress("Downloading", d, t) }); err != nil {
 		return "", err
 	}
-	e.progress("Verifying", 0, 1)
-	n, err := VerifyZip(zipPath)
-	if err != nil {
-		return "", fmt.Errorf("downloaded archive is damaged, nothing was changed: %w", err)
-	}
-	e.Logf("verified %d files", n)
+	dl := time.Since(t0)
+	e.Logf("downloaded in %s (%s)", dl.Round(time.Second), rateText(v.Size, dl))
+	// one pass: every entry is checked and staged, then swapped in only if all were intact
 	srcs := e.sources()
+	t1 := time.Now()
 	res, err := Extract(zipPath, targets(srcs), func(d, t int64) { e.progress("Unpacking", d, t) }, e.Logf)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("downloaded archive: %w", err)
 	}
+	ex := time.Since(t1)
+	e.Logf("unpacked %d files in %s (download %s, unpack %s)", res.Restored, ex.Round(time.Second), dl.Round(time.Second), ex.Round(time.Second))
 	after := scanAll(srcs, e.Logf)
 	if m, err := e.cloudManifest(v.Key); err != nil {
 		e.Logf("cache manifest: %v", err)
 	} else {
 		e.seedHashes(m, after)
 	}
-	e.partRestore("Shader cache", fmt.Sprintf("restored %d files", res.Restored))
+	e.partRestore("Shader cache", "restored "+nFiles(res.Restored))
 	e.state.Restored = v.Key
 	e.state.LastFP = Fingerprint(after)
 	e.state.LastWhat = "restore"
@@ -347,7 +361,7 @@ func (e *Engine) backupCache(force bool) (string, error) {
 	} else if fp == e.state.LastFP {
 		return "Shader cache unchanged since " + since + ", nothing to upload.", nil
 	}
-	versions, err := e.Versions()
+	versions, err := e.allVersions() // the newest of every key of this GPU and driver
 	if err != nil {
 		return "", fmt.Errorf("cannot reach the cloud: %w", err)
 	}
@@ -421,35 +435,28 @@ func (e *Engine) backupCache(force bool) (string, error) {
 	if err := e.putManifest(key, written); err != nil {
 		e.Logf("could not upload the manifest of %s: %v", key, err)
 	}
-	e.partUpload("Shader cache", fmt.Sprintf("uploaded %d files", len(written)))
-	restoredFrom := e.state.Restored
+	e.partUpload("Shader cache", "uploaded "+nFiles(len(written)))
 	// the whole scan, so a file that stays locked does not count as new next time
 	e.state.LastFP, e.state.Restored, e.state.LastWhat = fp, key, "the last backup"
 	e.saveState()
 	e.saveManifest(files)
 
 	// Only once the new archive is in the bucket at full size are older ones
-	// deleted, keeping the newest Keep (the one just uploaded included).
+	// deleted: every other backup of this GPU and driver, under any key.
 	if err := e.checkUploaded(key, st.Size()); err != nil {
 		e.Logf("kept the older backups: %v", err)
-	} else if len(versions) >= Keep {
-		for _, v := range versions[Keep-1:] {
+	} else {
+		for _, v := range versions {
 			if v.Key == key {
 				continue
 			}
 			if err := e.delVersion(v.Key); err != nil {
 				e.Logf("could not delete old backup %s: %v", v.Key, err)
+			} else if k, _, _, _ := ParseObjectKey(v.Key); k != e.Key {
+				e.Logf("deleted older backup %s (another key of this GPU and driver; now stored as %s)", v.Key, key)
 			} else {
 				e.Logf("deleted old backup %s", v.Key)
 			}
-		}
-	}
-	// the fallback backup this session restored from is now part of the new one
-	if k, _, _, ok := ParseObjectKey(restoredFrom); ok && e.inFamily(k) && e.checkUploaded(key, st.Size()) == nil {
-		if err := e.delVersion(restoredFrom); err != nil {
-			e.Logf("could not delete old backup %s: %v", restoredFrom, err)
-		} else {
-			e.Logf("key migration done: deleted %s, now stored as %s", restoredFrom, key)
 		}
 	}
 	e.abortStale()
@@ -660,6 +667,14 @@ func Summary(srcs []Source, files, skipped []FileRef) string {
 		b.WriteString("Tip: close the programs that hold them (browser, Steam overlay), or right-click\r\nShaderSync.exe > Run as administrator, which can copy locked files too.\r\n")
 	}
 	return b.String()
+}
+
+// rateText is a transfer speed such as "38.6 MB/s".
+func rateText(n int64, d time.Duration) string {
+	if d <= 0 {
+		return "-"
+	}
+	return fmt.Sprintf("%.1f MB/s", float64(n)/(1<<20)/d.Seconds())
 }
 
 func humanBytes(n int64) string {

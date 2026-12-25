@@ -234,7 +234,8 @@ func TestFallbackKey(t *testing.T) {
 		t.Fatal(v)
 	}
 
-	// a fallback this session did not restore from is left alone
+	// 1.0.10: a verified backup leaves one cache per GPU and driver, so an
+	// older one under another key goes too (whether restored or not)
 	ec := newEngine(t, store, fakeEnv(t.TempDir()), plain)
 	write(t, filepath.Join(ec.Env().LocalAppData, `NVIDIA\DXCache\c.nvph`), "c")
 	if _, err := ec.Backup(true); err != nil {
@@ -248,7 +249,7 @@ func TestFallbackKey(t *testing.T) {
 	if _, err := ed.Backup(true); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := store.objs[other[0].Key]; !ok {
-		t.Fatal("a gpu/driver backup that was not restored must stay")
+	if _, ok := store.objs[other[0].Key]; ok {
+		t.Fatal("the older gpu/driver backup should be gone after a verified newer one")
 	}
 }

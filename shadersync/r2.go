@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -53,10 +56,29 @@ type R2 struct {
 
 var r2HTTP = &http.Client{
 	Timeout:       0, // big bodies; each request has its own context deadline instead
+	Transport:     r2Transport(true),
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
+// r2Transport keeps enough connections for parallel parts. With separate
+// (HTTP/1.1) connections each range gets its own TCP stream; over HTTP/2
+// they would all share one.
+func r2Transport(separate bool) *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.MaxIdleConns = 64
+	t.MaxIdleConnsPerHost = 64
+	t.ReadBufferSize, t.WriteBufferSize = 256<<10, 256<<10
+	if separate {
+		t.ForceAttemptHTTP2 = false
+		t.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	}
+	return t
+}
+
 func escape(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
+
+// r2TestURL replaces the endpoint in tests ("" = R2).
+var r2TestURL = ""
 
 func r2Host() string { return r2Account + ".r2.cloudflarestorage.com" }
 
@@ -112,6 +134,9 @@ func (r R2) do(method, key string, q map[string]string, body io.Reader, size int
 	}
 	path, qs := objectPath(key), canonQuery(q)
 	u := "https://" + r2Host() + path
+	if r2TestURL != "" {
+		u = r2TestURL + path
+	}
 	if qs != "" {
 		u += "?" + qs
 	}
@@ -197,9 +222,158 @@ func (r R2) List(prefix string) ([]Object, error) {
 	}
 }
 
-// Get downloads key into file, resuming with a Range request after a dropped
-// connection. size is the expected length (0 = unknown).
+// Parallel transfers: R2 limits each connection, so big archives are moved as
+// many byte ranges (download) or multipart parts (upload) at once.
+var (
+	ParallelParts = 12              // requests in flight
+	RangePart     = int64(32 << 20) // download range size
+	partRetries   = 10              // tries per range or part, with growing pauses (about 4 min in all)
+)
+
+// Get downloads key into file. With a known size of at least two ranges it
+// fetches ParallelParts ranges at once into a file of the final size, each
+// range retried and resumed on its own after a dropped connection.
 func (r R2) Get(key, file string, size int64, progress func(done, total int64)) error {
+	if size >= 2*RangePart && ParallelParts > 1 {
+		err := r.getParallel(key, file, size, progress)
+		if !errors.Is(err, errNoRanges) {
+			return err
+		}
+	}
+	return r.GetSingle(key, file, size, progress)
+}
+
+var errNoRanges = errors.New("server ignored the byte range")
+
+// throttle calls fn at most every 200 ms, and always for the final value.
+func throttle(fn func(done, total int64)) func(done, total int64) {
+	if fn == nil {
+		return func(int64, int64) {}
+	}
+	var mu sync.Mutex
+	var next time.Time
+	return func(done, total int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if now := time.Now(); now.After(next) || done == total {
+			next = now.Add(200 * time.Millisecond)
+			fn(done, total)
+		}
+	}
+}
+
+// pause is the wait before try n (1-based) of a range or part.
+var pause = func(n int) time.Duration { return min(time.Duration(1<<min(n, 5))*time.Second, 30*time.Second) }
+
+func (r R2) getParallel(key, file string, size int64, progress func(done, total int64)) error {
+	f, err := os.OpenFile(file, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(size); err != nil { // the whole size up front
+		return err
+	}
+	ctx, cancel := context.WithCancel(r.ctx())
+	defer cancel()
+	rc := r
+	rc.Ctx = ctx
+	report := throttle(progress)
+	var done atomic.Int64
+	parts := int((size + RangePart - 1) / RangePart)
+	jobs := make(chan int, parts)
+	for i := 0; i < parts; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	var once sync.Once
+	var first error
+	fail := func(err error) { once.Do(func() { first = err; cancel() }) }
+	var wg sync.WaitGroup
+	for w := 0; w < min(ParallelParts, parts); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 1<<20)
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				off := int64(i) * RangePart
+				ln := min(RangePart, size-off)
+				if err := rc.getRange(key, f, off, ln, buf, &done, size, report); err != nil {
+					fail(err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if first != nil {
+		return first
+	}
+	if err := r.ctx().Err(); err != nil {
+		return err
+	}
+	report(size, size)
+	return nil
+}
+
+// getRange fetches bytes off..off+ln-1 into f, resuming where a dropped try stopped.
+func (r R2) getRange(key string, f *os.File, off, ln int64, buf []byte, done *atomic.Int64, total int64, report func(int64, int64)) error {
+	var got int64
+	var last error
+	for try := 1; try <= partRetries; try++ {
+		if try > 1 {
+			select {
+			case <-time.After(pause(try - 1)):
+			case <-r.ctx().Done():
+				return r.ctx().Err()
+			}
+		}
+		res, err := r.do("GET", key, nil, nil, 0, "", map[string]string{"Range": fmt.Sprintf("bytes=%d-%d", off+got, off+ln-1)}, 15*time.Minute)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || r.ctx().Err() != nil {
+				return err
+			}
+			last = err
+			continue
+		}
+		if res.StatusCode != http.StatusPartialContent {
+			res.Body.Close()
+			return errNoRanges
+		}
+		for got < ln {
+			n, err := res.Body.Read(buf[:min(int64(len(buf)), ln-got)])
+			if n > 0 {
+				if _, werr := f.WriteAt(buf[:n], off+got); werr != nil {
+					res.Body.Close()
+					return werr
+				}
+				got += int64(n)
+				report(done.Add(int64(n)), total)
+			}
+			if err != nil {
+				if err != io.EOF || got < ln {
+					last = err
+				}
+				break
+			}
+		}
+		res.Body.Close()
+		if got == ln {
+			return nil
+		}
+		if last == nil {
+			last = fmt.Errorf("range ended early: %d of %d bytes", got, ln)
+		}
+	}
+	return fmt.Errorf("download of bytes %d-%d failed: %w", off, off+ln-1, last)
+}
+
+// GetSingle downloads key over one connection, resuming with a Range request
+// after a dropped connection. size is the expected length (0 = unknown).
+func (r R2) GetSingle(key, file string, size int64, progress func(done, total int64)) error {
 	f, err := os.Create(file)
 	if err != nil {
 		return err
@@ -243,6 +417,22 @@ func (r R2) Get(key, file string, size int64, progress func(done, total int64)) 
 		last = err
 	}
 	return fmt.Errorf("download failed: %w", last)
+}
+
+// countReader reports each read's size to fn and adds it to n.
+type countReader struct {
+	r  io.Reader
+	n  *int64
+	fn func(int64)
+}
+
+func (c *countReader) Read(b []byte) (int, error) {
+	k, err := c.r.Read(b)
+	if k > 0 {
+		*c.n += int64(k)
+		c.fn(int64(k))
+	}
+	return k, err
 }
 
 type progressReader struct {
@@ -311,26 +501,73 @@ func (r R2) Put(key, file string, progress func(done, total int64)) error {
 		PartNumber int
 		ETag       string
 	}
-	var parts []cpart
-	for n, off := 1, int64(0); off < size; n, off = n+1, off+part {
-		ln := min(part, size-off)
-		var etag string
-		err := retry(4, func() error {
-			before := done
-			pr := &progressReader{r: io.NewSectionReader(f, off, ln), done: &done, total: size, fn: progress}
-			res, err := r.do("PUT", key, map[string]string{"partNumber": strconv.Itoa(n), "uploadId": init.UploadId}, pr, ln, "UNSIGNED-PAYLOAD", nil, time.Hour)
-			if err != nil {
-				done = before
-				return err
+	count := int((size + part - 1) / part)
+	parts := make([]cpart, count)
+	ctx, cancel := context.WithCancel(r.ctx())
+	defer cancel()
+	rc := r
+	rc.Ctx = ctx
+	report := throttle(progress)
+	var sent atomic.Int64
+	jobs := make(chan int, count)
+	for i := 0; i < count; i++ {
+		jobs <- i
+	}
+	close(jobs)
+	var once sync.Once
+	var first error
+	var wg sync.WaitGroup
+	for w := 0; w < min(max(ParallelParts, 1), count); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				n, off := i+1, int64(i)*part
+				ln := min(part, size-off)
+				var etag string
+				var err error
+				for try := 1; try <= partRetries; try++ {
+					if try > 1 {
+						select {
+						case <-time.After(pause(try - 1)):
+						case <-ctx.Done():
+						}
+					}
+					if ctx.Err() != nil {
+						err = ctx.Err()
+						break
+					}
+					var mine int64
+					pr := &countReader{r: io.NewSectionReader(f, off, ln), n: &mine, fn: func(d int64) { report(sent.Add(d), size) }}
+					var res *http.Response
+					res, err = rc.do("PUT", key, map[string]string{"partNumber": strconv.Itoa(n), "uploadId": init.UploadId}, pr, ln, "UNSIGNED-PAYLOAD", nil, time.Hour)
+					if err == nil {
+						etag = res.Header.Get("ETag")
+						err = drain(res, nil)
+					}
+					if err == nil {
+						break
+					}
+					sent.Add(-mine) // this part is sent again
+				}
+				if err != nil {
+					once.Do(func() { first = fmt.Errorf("upload part %d: %w", n, err); cancel() })
+					return
+				}
+				parts[i] = cpart{n, etag}
 			}
-			etag = res.Header.Get("ETag")
-			return drain(res, nil)
-		})
-		if err != nil {
-			abort()
-			return fmt.Errorf("upload part %d: %w", n, err)
-		}
-		parts = append(parts, cpart{n, etag})
+		}()
+	}
+	wg.Wait()
+	if first == nil {
+		first = r.ctx().Err()
+	}
+	if first != nil {
+		abort()
+		return first
 	}
 	var b strings.Builder
 	b.WriteString("<CompleteMultipartUpload>")

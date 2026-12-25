@@ -199,7 +199,7 @@ func (e *Engine) RestoreSaves() string {
 	st.Checked = true
 	e.saveSavesState(st)
 	e.Logf("restored %d save files from %s", n, v.Key)
-	e.partRestore("Saves", fmt.Sprintf("restored %d files", n))
+	e.partRestore("Saves", "restored "+nFiles(n))
 	return fmt.Sprintf("Saves restored from %s.", stampText(v.Stamp))
 }
 
@@ -357,7 +357,7 @@ func (e *Engine) BackupSaves(force bool) string {
 	st2.Checked = true
 	e.saveSavesState(st2)
 	e.Logf("uploaded %d save files (%s) as %s", len(written), humanBytes(st.Size()), key)
-	e.partUpload("Saves", fmt.Sprintf("uploaded %d files", len(written)))
+	e.partUpload("Saves", "uploaded "+nFiles(len(written)))
 	if err := e.checkUploaded(key, st.Size()); err != nil {
 		e.Logf("kept the older save versions: %v", err)
 	} else if all, err := e.versionsOf(e.SavesKey); err == nil && len(all) > SavesKeep {
@@ -369,7 +369,7 @@ func (e *Engine) BackupSaves(force bool) string {
 			}
 		}
 	}
-	return fmt.Sprintf("Saves uploaded (%d files).", len(written))
+	return "Saves uploaded (" + nFiles(len(written)) + ")."
 }
 
 // savesManifest is the manifest of a save version, from the bucket or, when
